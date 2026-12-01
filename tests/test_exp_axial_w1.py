@@ -110,6 +110,7 @@ class _RejectingCoder(FakeAxialCoder):
     proposal_calls: int = 0
     repair_calls: int = 0
     counter_calls: int = 0
+    relation_errors: int = 0
 
     def proposals(self, body):
         self.proposal_calls += 1
@@ -159,22 +160,39 @@ class _RejectingCoder(FakeAxialCoder):
         ])
 
     def with_structured_output(self, schema, **kwargs):
-        if self.mode in {"provider_500", "provider_429"}:
+        if self.mode in {
+            "provider_500", "provider_429", "provider_502", "provider_503", "provider_400",
+            "provider_timeout", "provider_connection", "provider_at_5", "relation_error",
+        }:
             from langchain_core.runnables import RunnableLambda
 
-            code = 500 if self.mode == "provider_500" else 429
             inner = super().with_structured_output(schema, **kwargs)
             parent = self
+            name = getattr(schema, "__name__", "")
 
-            def _raise_once(_messages):
-                if parent.call_count == 0:
-                    parent.call_count += 1
+            def _raise_selected(_messages):
+                parent.call_count += 1
+                error = None
+                if parent.mode == "provider_timeout" and parent.call_count == 1:
+                    error = TimeoutError("timed out")
+                elif parent.mode == "provider_connection" and parent.call_count == 1:
+                    error = ConnectionError("connection reset")
+                elif parent.mode == "provider_at_5" and parent.call_count == 5:
+                    error = RuntimeError("HTTP 500")
+                    error.status_code = 500
+                elif parent.mode == "relation_error" and name == "AxialRelationDecisions" and parent.relation_errors == 0:
+                    parent.relation_errors += 1
+                    error = RuntimeError("review blew up")
+                elif parent.mode.startswith("provider_") and parent.mode not in {"provider_at_5", "provider_timeout", "provider_connection"} and parent.call_count == 1:
+                    code = int(parent.mode.rsplit("_", 1)[-1])
                     error = RuntimeError(f"HTTP {code}")
                     error.status_code = code
+                if error is not None:
                     raise error
+                parent.call_count -= 1
                 return inner.invoke(_messages)
 
-            return RunnableLambda(_raise_once)
+            return RunnableLambda(_raise_selected)
         if self.mode not in {"gate", "all_malformed"}:
             return super().with_structured_output(schema, **kwargs)
         from langchain_core.messages import AIMessage
@@ -854,6 +872,24 @@ def test_grounded_ignores_the_reviewer_and_downstream_eligibility():
     assert overall["downstream_eligible"] == 0
     assert overall["supporting_cases"] == 3
     assert overall["additional_supporting_cases"] == 1
+    same_document = {
+        **anchored,
+        "doc_id": "d1",
+        "respondent_id": "r1",
+        "supporting_cases": [
+            {"case_id": "r1", "both_endpoints": True, "passage_ids": ["p-other"]},
+            {"case_id": "r2", "respondent_id": "r2", "document_id": "d2", "both_endpoints": True, "passage_ids": ["p-new"]},
+        ],
+    }
+    missed = build_metrics(
+        round_rows=[{"from_id": "a", "to_id": "b", "evidence_class": CLASS_SAME}],
+        relationships=[same_document],
+        prompt_log=[],
+        elapsed_seconds=None,
+        token_prices=None,
+    )
+    assert missed["overall"]["supporting_cases"] == 2
+    assert missed["overall"]["additional_supporting_cases"] == 1
     reasons = overall["eligibility_failures_by_reason"]
     assert "ineligible" not in reasons
     assert "accepted" not in reasons
@@ -1365,7 +1401,15 @@ def _offline_common(tmp_path):
     return source, history, frozen
 
 
-@pytest.mark.parametrize("mode,code", [("provider_500", 500), ("provider_429", 429)])
+@pytest.mark.parametrize("mode,code", [
+    ("provider_500", 500),
+    ("provider_429", 429),
+    ("provider_502", 502),
+    ("provider_503", 503),
+    ("provider_400", 400),
+    ("provider_timeout", "timeout"),
+    ("provider_connection", "connectionerror"),
+])
 def test_provider_error_settles_possible_spend_and_resume_keeps_it(tmp_path, mode, code):
     from langgraph.checkpoint.memory import InMemorySaver
 
@@ -1404,7 +1448,7 @@ def test_provider_error_settles_possible_spend_and_resume_keeps_it(tmp_path, mod
         if item["status"] == "failed" and item["reason"] == f"provider_error_{code}"
     ]
     assert len(matched) == 1
-    assert any(item["status"] == "budget_blocked" and item["reason"] == f"provider_error_{code}" for item in report["pair_outcomes"])
+    assert any(item["status"] == "provider_stopped" and item["reason"] == f"provider_error_{code}" for item in report["pair_outcomes"])
     attempt_id = row["attempt_id"]
     possible = row["settlement"]["possible_dollars"]
     resumed = exp_axial_w1(
@@ -1460,3 +1504,166 @@ def test_schema_repair_allowance_is_enforced_and_not_counted_as_proposals(tmp_pa
     assert package["axial_proposal"]["consumed"] == experiment["axial_proposal"]["consumed"]
     assert package["axial_proposal"]["consumed"] <= package["axial_proposal"]["reserved"]
     _assert_allowances_within_reserve(report)
+
+
+def test_mid_run_provider_error_resumes_and_the_kill_guard_counts_possible_spend(tmp_path):
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from automated_grounded_theory.exp_axial_w1 import _exposure
+
+    source, history, frozen = _offline_common(tmp_path)
+    coder = _RejectingCoder(mode="provider_at_5")
+    saver = InMemorySaver()
+    thread = "provider-at-5"
+    common = dict(
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+        checkpointer=saver,
+        thread_id=thread,
+    )
+    stopped = exp_axial_w1(source, coder, **common)
+    assert stopped["status"] == "incomplete"
+    assert stopped["reason"] == "provider_error_500"
+    failed = [row for row in stopped["attempt_ledger"] if row.get("status") == "failed"]
+    assert len(failed) == 1
+    attempt_id = failed[0]["attempt_id"]
+    possible = failed[0]["settlement"]["possible_dollars"]
+    assert failed[0]["provider_usage"] is None
+    assert possible == failed[0]["reservation"]["dollars"]
+    assert any(row["status"] == "provider_stopped" for row in stopped["pair_outcomes"])
+    resumed = exp_axial_w1(source, coder, resuming=True, **common)
+    assert resumed["status"] == "completed"
+    assert resumed["stop"] == ""
+    assert any(item.get("reason") == "provider_error_500" for item in resumed["provider_error_history"])
+    restored = [row for row in resumed["attempt_ledger"] if row.get("attempt_id") == attempt_id]
+    assert len(restored) == 1
+    assert restored[0]["status"] == "failed"
+    assert restored[0]["settlement"]["possible_dollars"] == possible
+    exposure = _exposure(resumed["result"].metadata)
+    settled = sum(
+        float(row["settlement"]["dollars"])
+        for row in resumed["attempt_ledger"]
+        if isinstance(row.get("settlement"), dict) and row["settlement"].get("dollars") is not None
+    )
+    assert exposure + 1e-9 >= settled + possible
+    assert exposure > settled
+    same = resumed["metrics"]["by_class"]["same_respondent"]
+    lexical = resumed["metrics"]["by_class"]["lexical_cross_case"]
+    unattributed = resumed["metrics"]["unattributed"]
+    assert resumed["metrics"]["overall"]["dollars"] is None
+    for bucket in (same, lexical, unattributed):
+        if bucket.get("possible_dollars"):
+            assert bucket["dollars"] is None
+            assert bucket["input_tokens"] is None
+        elif bucket.get("settled_spend"):
+            assert bucket["dollars"] == bucket["settled_spend"]["dollars"]
+    settled_dollars = sum(bucket["settled_spend"]["dollars"] for bucket in (same, lexical, unattributed))
+    possible_dollars = sum(bucket["possible_dollars"] for bucket in (same, lexical, unattributed))
+    assert settled_dollars == pytest.approx(resumed["metrics"]["overall"]["settled_spend"]["dollars"])
+    assert possible_dollars == pytest.approx(resumed["metrics"]["overall"]["possible_dollars"])
+    assert possible_dollars + 1e-9 >= possible
+
+
+def test_relation_review_error_is_resumed_and_not_reported_complete(tmp_path):
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    source, history, frozen = _offline_common(tmp_path)
+    coder = _RejectingCoder(mode="relation_error")
+    saver = InMemorySaver()
+    thread = "relation-error"
+    common = dict(
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+        checkpointer=saver,
+        thread_id=thread,
+    )
+    stopped = exp_axial_w1(source, coder, **common)
+    assert stopped["status"] == "incomplete"
+    assert stopped["status"] != "completed"
+    assert stopped["reason"] == "review_error"
+    unreviewed = [
+        row for row in stopped["result"].relationships
+        if not row.get("synthetic") and not row.get("reviewer_disposition")
+    ]
+    assert unreviewed
+    resumed = exp_axial_w1(source, coder, resuming=True, **common)
+    reviewed = [row for row in resumed["result"].relationships if not row.get("synthetic")]
+    assert reviewed
+    assert all(row.get("reviewer_disposition") for row in reviewed)
+    assert resumed["status"] == "completed"
+    assert resumed["stop"] != "review_error"
+    assert any(item.get("reason") == "review_error" for item in resumed["provider_error_history"])
+
+
+def test_unknown_class_spend_is_null_and_settled_spend_reconciles():
+    from automated_grounded_theory.exp_axial_w1 import CLASS_LEXICAL, CLASS_SAME, ledger_class_spend, ledger_measured_spend
+
+    ledger = [
+        {
+            "status": "settled",
+            "stage": "axial_proposal",
+            "evidence_class": CLASS_SAME,
+            "provider_usage": {"input_tokens": 10000, "output_tokens": 400},
+            "settlement": {"dollars": 0.0135},
+        },
+        {
+            "status": "failed",
+            "stage": "axial_proposal",
+            "evidence_class": CLASS_SAME,
+            "provider_usage": None,
+            "reservation": {"dollars": 0.01},
+            "settlement": {"dollars": None, "possible_dollars": 0.01},
+        },
+        {
+            "status": "settled",
+            "stage": "axial_proposal",
+            "evidence_class": CLASS_LEXICAL,
+            "provider_usage": {"input_tokens": 5000, "output_tokens": 560},
+            "settlement": {"dollars": 0.00765},
+        },
+    ]
+    buckets = ledger_class_spend(ledger)
+    assert buckets[CLASS_SAME]["dollars"] is None
+    assert buckets[CLASS_SAME]["input_tokens"] is None
+    assert buckets[CLASS_SAME]["settled"]["input_tokens"] == 10000
+    assert buckets[CLASS_SAME]["settled"]["dollars"] == pytest.approx(0.0135)
+    assert buckets[CLASS_SAME]["possible_dollars"] == pytest.approx(0.01)
+    assert buckets[CLASS_LEXICAL]["input_tokens"] == 5000
+    assert buckets[CLASS_LEXICAL]["dollars"] == pytest.approx(0.00765)
+    assert ledger_measured_spend(ledger)["dollars"] is None
+    assert (
+        buckets[CLASS_SAME]["settled"]["dollars"]
+        + buckets[CLASS_LEXICAL]["settled"]["dollars"]
+        + buckets["unattributed"]["settled"]["dollars"]
+    ) == pytest.approx(0.02115)
+
+
+def test_sampling_fingerprint_is_stable_for_the_same_model_object():
+    from automated_grounded_theory.exp_axial_w1 import experiment_model_config, startup_fingerprint
+
+    source, _quotes = _corpus()
+
+    class _SamplingModel:
+        def __init__(self):
+            self.max_retries = 2
+            self.temperature = None
+            self.seed = None
+
+    first = _SamplingModel()
+    opened = startup_fingerprint(source, first, commit="offline-fixture", timeout=300, seed=4401)
+    again = startup_fingerprint(source, first, commit="offline-fixture", timeout=300, seed=4401)
+    fresh = startup_fingerprint(source, _SamplingModel(), commit="offline-fixture", timeout=300, seed=4401)
+    assert opened["model_config"] == again["model_config"] == fresh["model_config"]
+    config = experiment_model_config(first, timeout=300, seed=4401)
+    assert config["temperature"] == 0.0
+    assert config["seed"] == 4401
+    assert first.temperature == 0.0
+    assert first.seed == 4401

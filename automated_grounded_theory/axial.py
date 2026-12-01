@@ -4861,6 +4861,28 @@ async def _structured_call(
             call_audits=audits,
         )
     except TimeoutError:
+        from automated_grounded_theory.exp_axial_w1 import _experiment_spec, record_provider_failure
+
+        if _experiment_spec(metadata) is not None:
+            record_provider_failure(metadata, attempt_id if tracked else "", "provider_error_timeout", stage=ledger_stage)
+            return {
+                "refused": True,
+                "unparsed": False,
+                "repair_pending": False,
+                "reason": "provider_error_timeout",
+                "parsed": {},
+                "usage": {},
+                "sent": list(messages),
+                "audits": [{
+                    "kind": kind,
+                    "status": "error",
+                    "reason": "provider_error_timeout",
+                    "messages": list(messages),
+                    "parsed": {},
+                    "usage": {},
+                    "estimated_input_tokens": guard_estimate,
+                }],
+            }
         if tracked:
             settle_attempt(metadata, attempt_id, known=False, timed_out=True)
         raise
@@ -4881,24 +4903,18 @@ async def _structured_call(
             "audits": audits,
         }
     except Exception as exc:
-        from automated_grounded_theory.exp_axial_w1 import provider_error_code
+        from automated_grounded_theory.exp_axial_w1 import (
+            _experiment_spec,
+            provider_error_code,
+            provider_failure_reason,
+            record_provider_failure,
+        )
 
+        reason = provider_failure_reason(exc)
         code = provider_error_code(exc)
-        if code not in {429, 500}:
+        if reason is None or (_experiment_spec(metadata) is None and code not in {429, 500}):
             raise
-        reason = f"provider_error_{code}"
-        if tracked:
-            settle_attempt(metadata, attempt_id, known=False, failed=True)
-            row = next(
-                (item for item in (metadata.get("exp_attempt_ledger") or []) if str(item.get("attempt_id") or "") == attempt_id),
-                None,
-            )
-            if isinstance(row, dict):
-                row["reason"] = reason
-                row["spend"] = "unknown/possible"
-        metadata["axial_stop"] = reason
-        metadata["status"] = "incomplete"
-        metadata["complete"] = False
+        record_provider_failure(metadata, attempt_id if tracked else "", reason, stage=ledger_stage)
         return {
             "refused": True,
             "unparsed": False,
@@ -7216,6 +7232,8 @@ async def _advance_relation_review(
             row["relation_unreviewed_reason"] = reason
             unreviewed.append({"relationship_id": relationship_id, "reason": reason})
         metadata["relation_unreviewed_rows"] = unreviewed
+        if not unreviewed:
+            metadata.pop("relation_review_incomplete", None)
         return {"relationships": updated, "metadata": metadata, "prompt_log": logs}
 
     index = int(progress.get("next_index") or 0)
@@ -7241,8 +7259,32 @@ async def _advance_relation_review(
         logs.append(audit)
         _record_audit_usage(metadata, audit)
     if stop or parsed is None:
-        reason = stop or str(metadata.get("decision_stop") or "review_error")
+        reason = stop or str((audit or {}).get("reason") or "") or str(metadata.get("decision_stop") or "review_error")
         add_stop_reason(progress, reason)
+        from automated_grounded_theory.exp_axial_w1 import _experiment_spec
+
+        stage_now = str(metadata.get("provider_error_stage") or "")
+        hold_review = _experiment_spec(metadata) is not None and (
+            reason == "review_error" or (str(reason).startswith("provider_error") and stage_now in {"", "axial_relation_review"})
+        )
+        if hold_review:
+            progress["open"] = False
+            metadata["decision_chunk_state"] = progress
+            metadata["relation_review_incomplete"] = reason
+            if reason == "review_error":
+                history = [item for item in (metadata.get("provider_error_history") or []) if isinstance(item, dict)]
+                history.append({"reason": "review_error", "stage": "axial_relation_review"})
+                metadata["provider_error_history"] = history
+                metadata["provider_error_stage"] = "axial_relation_review"
+            metadata["status"] = "incomplete"
+            metadata["complete"] = False
+            reviewed = {str(item) for item in (progress.get("reviewed_ids") or [])}
+            metadata["relation_unreviewed_rows"] = [
+                {"relationship_id": str(row.get("relationship_id") or ""), "reason": reason}
+                for row in relationships
+                if str(row.get("relationship_id") or "") and str(row.get("relationship_id") or "") not in reviewed
+            ]
+            return {"relationships": relationships, "metadata": metadata, "prompt_log": logs}
         if parsed is None and audit and str(audit.get("status") or "") not in {"omitted", "refused", "not_sent"}:
             note_chunk_send(progress, audit, estimate=int((audit or {}).get("estimated_input_tokens") or 0))
         progress["next_index"] = len(chunks)
@@ -8835,6 +8877,17 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
         metadata["graph_finished"] = True
         metadata["analytical_coverage"] = "incomplete"
         return
+    from automated_grounded_theory.exp_axial_w1 import _experiment_spec
+
+    if _experiment_spec(metadata) is not None:
+        axial_stop = str(metadata.get("axial_stop") or "")
+        if axial_stop.startswith("provider_error") or metadata.get("relation_review_incomplete"):
+            metadata["status"] = "incomplete"
+            metadata["complete"] = False
+            metadata["graph_finished"] = True
+            metadata["analytical_coverage"] = "partial"
+            metadata["stop"] = axial_stop or str(metadata.get("relation_review_incomplete") or "")
+            return
     metadata["graph_finished"] = True
     required = [
         row for row in (metadata.get("stage_outcomes") or {}).values()
@@ -8872,9 +8925,18 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
         metadata["analytical_coverage"] = "budget_limited"
         metadata["stop"] = analytical_stop or "budget_limited"
         return
+    unreviewed = metadata.get("relation_unreviewed_rows") or []
+    if _experiment_spec(metadata) is not None and unreviewed:
+        metadata["status"] = "incomplete"
+        metadata["complete"] = False
+        metadata["analytical_coverage"] = "partial"
+        metadata["stop"] = str(metadata.get("relation_review_incomplete") or metadata.get("decision_stop") or "unreviewed_relations")
+        return
     metadata["status"] = "complete"
     metadata["complete"] = True
     metadata["analytical_coverage"] = "complete"
+    if _experiment_spec(metadata) is not None and str(metadata.get("stop") or "").startswith("provider_error"):
+        metadata["stop"] = ""
     metadata.setdefault("stop", "")
 
 
@@ -12269,6 +12331,11 @@ def _axial_budget_resume_entry(state: Mapping[str, Any]) -> str | None:
         return "score_candidates"
     if kind == "axial_relation_review" and allowance:
         return "propose_relations"
+    stage = str(meta.get("provider_error_stage") or "")
+    if meta.get("relation_review_incomplete") and stage in {"", "axial_relation_review"}:
+        return "relation_checkpoint"
+    if str(meta.get("axial_stop") or "").startswith("provider_error") and stage == "axial_relation_review":
+        return "relation_checkpoint"
     if str(meta.get("axial_stop") or "").startswith("provider_error"):
         return "propose_relations"
     if allowance and str(meta.get("stage") or "") == "axial" and kind != "axial_relation_review":
@@ -12372,14 +12439,43 @@ async def _invoke(builder, saver, initial: AxialState | None, *, thread_id: str,
             elif finished_entry:
                 merged = dict(saved_meta)
                 merged["procedure"] = {**dict(saved_meta.get("procedure") or {}), **dict(procedure)}
-                progress = dict(merged.get("decision_chunk_state") or {})
-                if progress:
-                    progress["open"] = True
-                    progress["provisional"] = True
-                    merged["decision_chunk_state"] = progress
+                axial_stop = str(merged.get("axial_stop") or "")
+                stage = str(merged.get("provider_error_stage") or "")
+                provider_resume = axial_stop.startswith("provider_error") or bool(merged.get("relation_review_incomplete"))
+                if provider_resume and (stage == "axial_relation_review" or merged.get("relation_review_incomplete")):
+                    progress = dict(merged.get("decision_chunk_state") or {})
+                    if progress.get("kind") == "axial_relation_review":
+                        reviewed = {str(item) for item in (progress.get("reviewed_ids") or [])}
+                        chunks = list(progress.get("chunks") or [])
+                        next_index = len(chunks)
+                        for index, chunk in enumerate(chunks):
+                            if any(str(item) not in reviewed for item in chunk):
+                                next_index = index
+                                break
+                        progress["next_index"] = next_index
+                        progress["open"] = True
+                        progress["provisional"] = True
+                        progress["stop_reasons"] = [
+                            item for item in (progress.get("stop_reasons") or [])
+                            if not str(item).startswith("provider_error") and str(item) != "review_error"
+                        ]
+                        merged["decision_chunk_state"] = progress
+                    merged.pop("relation_review_incomplete", None)
+                elif provider_resume:
+                    progress = merged.get("decision_chunk_state")
+                    if isinstance(progress, Mapping) and progress.get("kind") == "axial_relation_review" and not progress.get("reviewed_ids"):
+                        merged.pop("decision_chunk_state", None)
+                else:
+                    progress = dict(merged.get("decision_chunk_state") or {})
+                    if progress:
+                        progress["open"] = True
+                        progress["provisional"] = True
+                        merged["decision_chunk_state"] = progress
                 merged.pop("decision_stop", None)
-                if str(merged.get("axial_stop") or "").startswith("provider_error"):
+                if axial_stop.startswith("provider_error"):
                     merged.pop("axial_stop", None)
+                    if str(merged.get("stop") or "").startswith("provider_error"):
+                        merged["stop"] = ""
                 merged["core_selection_withheld"] = False
                 await graph.aupdate_state(config, {"metadata": merged}, as_node=finished_entry)
                 await graph.ainvoke(None, config, durability=durability)
@@ -12796,6 +12892,12 @@ class AxialDecisionReviewer:
                 metadata["decision_tokens_used"] = tokens + estimate
             return parsed, audit
         except TimeoutError:
+            from automated_grounded_theory.exp_axial_w1 import _experiment_spec, record_provider_failure
+
+            if _experiment_spec(metadata) is not None:
+                record_provider_failure(metadata, attempt_id if tracked else "", "provider_error_timeout", stage=guard_stage)
+                audit.update(status="error", reason="provider_error_timeout", needs_review=True, flagged=True)
+                return None, audit
             if tracked:
                 settle_attempt(metadata, attempt_id, known=False, timed_out=True)
             raise
@@ -12806,27 +12908,25 @@ class AxialDecisionReviewer:
             audit.update(status="omitted", reason=exc.reason, needs_review=True, flagged=True)
             return None, audit
         except Exception as exc:
-            from automated_grounded_theory.exp_axial_w1 import provider_error_code
+            from automated_grounded_theory.exp_axial_w1 import (
+                _experiment_spec,
+                provider_error_code,
+                provider_failure_reason,
+                record_provider_failure,
+            )
 
+            reason = provider_failure_reason(exc)
             code = provider_error_code(exc)
-            if tracked:
-                settle_attempt(metadata, attempt_id, known=False, failed=True)
-            if code in {429, 500}:
-                reason = f"provider_error_{code}"
-                row = next(
-                    (item for item in (metadata.get("exp_attempt_ledger") or []) if str(item.get("attempt_id") or "") == attempt_id),
-                    None,
-                )
-                if isinstance(row, dict):
-                    row["reason"] = reason
-                    row["spend"] = "unknown/possible"
-                metadata["axial_stop"] = reason
-                metadata["status"] = "incomplete"
-                metadata["complete"] = False
+            if reason is not None and (_experiment_spec(metadata) is not None or code in {429, 500}):
+                record_provider_failure(metadata, attempt_id if tracked else "", reason, stage=guard_stage)
                 audit.update(status="error", reason=reason, needs_review=True, flagged=True)
                 return None, audit
+            if tracked and _experiment_spec(metadata) is not None:
+                settle_attempt(metadata, attempt_id, known=False, failed=True)
+            elif tracked and reason is None:
+                settle_attempt(metadata, attempt_id, known=False, failed=True)
             metadata["decision_stop"] = "review_error"
-            audit.update(status="error", error=f"{type(exc).__name__}: {exc}")
+            audit.update(status="error", error=f"{type(exc).__name__}: {exc}", reason="review_error")
             return None, audit
 
 

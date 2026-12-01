@@ -34,6 +34,7 @@ EXPERIMENT_ID = "exp-axial-w1"
 DRAW_SAME_RESPONDENT = 16
 DRAW_LEXICAL = 8
 DEFAULT_SEED = 4401
+EXPERIMENT_TEMPERATURE = 0.0
 CODING_CALLS = 36
 CODING_TOKENS = 216_000
 REQUEST_INPUT_CAP = 6000
@@ -299,10 +300,30 @@ def build_experiment_model(
 
     model = ChatXAI(model=name, api_key=api_key, max_retries=2, timeout=float(timeout))
     force_sdk_max_retries(model, timeout=float(timeout))
+    apply_experiment_sampling(model, seed=DEFAULT_SEED)
     return model
 
 
-def experiment_model_config(model: Any, *, timeout: float | None) -> dict[str, Any]:
+def apply_experiment_sampling(model: Any, *, seed: int = DEFAULT_SEED) -> None:
+    """Set the temperature and seed the experiment sends, before the fingerprint.
+
+    The run sets temperature 0 and the draw seed on the model. Hashing the
+    model before that records neither, so a second call with the same object
+    no longer matches the fingerprint from the first call.
+    """
+    if model is None or isinstance(model, str):
+        return
+    for name, value in (("temperature", EXPERIMENT_TEMPERATURE), ("seed", int(seed))):
+        try:
+            setattr(model, name, value)
+        except Exception:
+            try:
+                object.__setattr__(model, name, value)
+            except Exception:
+                pass
+
+
+def experiment_model_config(model: Any, *, timeout: float | None, seed: int = DEFAULT_SEED) -> dict[str, Any]:
     """Model, settings, SDK retries, and timeout. The manifest uses this too."""
     if model is None:
         described = EXPERIMENT_MODEL_NAME
@@ -326,6 +347,8 @@ def experiment_model_config(model: Any, *, timeout: float | None) -> dict[str, A
         "settings": settings,
         "sdk_max_retries": retries,
         "timeout": timeout,
+        "temperature": EXPERIMENT_TEMPERATURE,
+        "seed": int(seed),
         "prices": {
             "input_usd_per_million": FROZEN_TOKEN_PRICES["input_usd_per_million"],
             "output_usd_per_million": FROZEN_TOKEN_PRICES["output_usd_per_million"],
@@ -339,6 +362,7 @@ def startup_fingerprint(
     *,
     commit: str | None = None,
     timeout: float | None = None,
+    seed: int = DEFAULT_SEED,
 ) -> dict[str, Any]:
     """Commit, export manifest, model config, prompts, and eligibility rules.
 
@@ -348,6 +372,7 @@ def startup_fingerprint(
     """
     from automated_grounded_theory.axial import _evidence_source_hash
 
+    apply_experiment_sampling(model, seed=int(seed))
     book = _as_book(source.get("codebook"))
     normalized = dict(source)
     normalized["codebook"] = book
@@ -367,7 +392,7 @@ def startup_fingerprint(
     return {
         "commit": _git_commit() if commit is None else str(commit),
         "export_manifest": manifest,
-        "model_config": _sha(experiment_model_config(model, timeout=timeout)),
+        "model_config": _sha(experiment_model_config(model, timeout=timeout, seed=int(seed))),
         "prompts": _sha(_all_prompts()),
         "eligibility_rules": eligibility,
     }
@@ -1001,6 +1026,25 @@ def _evidence_failure_reasons(row: Mapping[str, Any]) -> list[str]:
     return found
 
 
+def _cited_passage_identity(row: Mapping[str, Any]) -> set[str]:
+    """Respondent or document of the cited passage itself.
+
+    Supporting cases that happen to contain the passage are extra evidence.
+    When none of them lists it, the passage's own respondent and document
+    still name the cited case.
+    """
+    keys = _case_identity_keys(row)
+    cited = str(row.get("passage_id") or "")
+    for loc in row.get("quote_locations") or []:
+        if not isinstance(loc, Mapping):
+            continue
+        located = str(loc.get("passage_id") or loc.get("quote_passage_id") or "")
+        if cited and located and located != cited:
+            continue
+        keys |= _case_identity_keys(loc)
+    return keys
+
+
 def _case_identity_keys(case: Mapping[str, Any]) -> set[str]:
     """Respondent, else document. Several fields can name the same case."""
     keys = set()
@@ -1028,13 +1072,16 @@ def _supporting_case_counts(rows: Sequence[Mapping[str, Any]]) -> tuple[int | No
             continue
         known = True
         cited = str(row.get("passage_id") or "")
-        cited_identity: set[str] = set()
+        cited_identity = _cited_passage_identity(row)
         for case in cases:
             if not isinstance(case, Mapping):
                 continue
             passage_ids = {str(item) for item in (case.get("passage_ids") or []) if str(item)}
             if cited and cited in passage_ids:
                 cited_identity |= _case_identity_keys(case)
+                for quote in case.get("quotes") or []:
+                    if isinstance(quote, Mapping) and str(quote.get("passage_id") or "") == cited:
+                        cited_identity |= _case_identity_keys(quote)
         for case in cases:
             if not isinstance(case, Mapping) or not case.get("case_id"):
                 continue
@@ -1265,6 +1312,7 @@ TERMINAL_PAIR_STATUS = {
     "empty_response",
     "failed",
     "budget_blocked",
+    "provider_stopped",
 }
 
 
@@ -1300,6 +1348,63 @@ def provider_error_code(exc: BaseException) -> int | None:
             return status
         current = current.__cause__ or current.__context__
     return None
+
+
+def _provider_error_slug(exc: BaseException) -> str:
+    return "".join(ch if ch.isalnum() else "_" for ch in type(exc).__name__).strip("_").lower() or "error"
+
+
+def _is_transport_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    name = type(exc).__name__.lower()
+    module = type(exc).__module__.lower()
+    transport = any(token in module for token in ("httpx", "openai", "httpcore", "requests", "urllib", "xai", "langchain"))
+    named = any(token in name for token in ("timeout", "connect", "connection", "network", "protocol", "transport"))
+    return bool(transport and named)
+
+
+def provider_failure_reason(exc: BaseException) -> str | None:
+    """Reason for an HTTP or transport failure. None for other exceptions.
+
+    The reason names the status code or the exception type. 500 and 429 are
+    not the only codes. Timeouts and connection failures are included.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        code = provider_error_code(current)
+        if code is not None:
+            return f"provider_error_{code}"
+        if isinstance(current, TimeoutError):
+            return "provider_error_timeout"
+        if _is_transport_error(current):
+            return f"provider_error_{_provider_error_slug(current)}"
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def record_provider_failure(metadata: dict[str, Any], attempt_id: str, reason: str, *, stage: str) -> None:
+    """Settle the open attempt as failed possible spend and keep the stop.
+
+    The reservation stays possible spend. Provider usage stays null. The
+    history keeps the reason after a later resume clears the current stop.
+    """
+    if attempt_id:
+        settle_attempt(metadata, attempt_id, known=False, failed=True)
+        row = _find_attempt(metadata, attempt_id)
+        if isinstance(row, dict):
+            row["reason"] = reason
+            row["spend"] = "unknown/possible"
+    history = [item for item in (metadata.get("provider_error_history") or []) if isinstance(item, dict)]
+    history.append({"reason": reason, "stage": stage})
+    metadata["provider_error_history"] = history
+    metadata["provider_error_stage"] = stage
+    metadata["axial_stop"] = reason
+    metadata["stop"] = reason
+    metadata["status"] = "incomplete"
+    metadata["complete"] = False
 
 
 def schema_repair_block(metadata: Mapping[str, Any]) -> str | None:
@@ -1815,6 +1920,7 @@ def _empty_scope_status(universe_n: int, draw: Mapping[str, Any]) -> str:
 def _pair_status_rank(status: str) -> int:
     return {
         "budget_blocked": 1,
+        "provider_stopped": 1,
         "attempted": 2,
         "failed": 3,
         "empty_response": 4,
@@ -1939,7 +2045,7 @@ def pair_outcomes(
     for key in order:
         if key not in status:
             if str(stop_reason).startswith("provider_error"):
-                put(key, "budget_blocked", stop_reason)
+                put(key, "provider_stopped", stop_reason)
             else:
                 put(key, "budget_blocked", stop_reason if stop_reason in budget_reasons else "call_allowance")
     for key in order:
@@ -2052,30 +2158,65 @@ def ledger_measured_spend(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
-def ledger_class_spend(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
-    """Settled input, output, and dollars by pair class, plus an unattributed bucket.
-
-    The buckets add up to the overall measured spend. Unknown usage returns null.
-    """
-    overall = ledger_measured_spend(rows)
-    if overall["dollars"] is None:
-        return None
-    buckets = {
-        CLASS_SAME: {"input_tokens": 0, "output_tokens": 0, "dollars": 0.0},
-        CLASS_LEXICAL: {"input_tokens": 0, "output_tokens": 0, "dollars": 0.0},
-        "unattributed": {"input_tokens": 0, "output_tokens": 0, "dollars": 0.0},
+def _empty_class_spend() -> dict[str, Any]:
+    return {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "dollars": 0.0,
+        "possible_dollars": 0.0,
+        "unknown": False,
+        "settled": {"input_tokens": 0, "output_tokens": 0, "dollars": 0.0},
     }
+
+
+def ledger_class_spend(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Settled and possible spend by pair class, plus an unattributed bucket.
+
+    A bucket that contains an attempt with unknown usage has null tokens and
+    dollars. Settled usage and possible spend stay on the bucket and add up
+    across buckets. A run with no dispatched attempt returns null.
+    """
+    buckets = {
+        CLASS_SAME: _empty_class_spend(),
+        CLASS_LEXICAL: _empty_class_spend(),
+        "unattributed": _empty_class_spend(),
+    }
+    saw = False
     for row in rows:
         if str(row.get("status") or "") not in DISPATCHED_ATTEMPT:
             continue
-        usage = row.get("provider_usage") if isinstance(row.get("provider_usage"), Mapping) else {}
-        settlement = row.get("settlement") if isinstance(row.get("settlement"), Mapping) else {}
+        saw = True
         label = str(row.get("evidence_class") or "")
         if label not in {CLASS_SAME, CLASS_LEXICAL}:
             label = "unattributed"
-        buckets[label]["input_tokens"] += int(usage.get("input_tokens") or 0)
-        buckets[label]["output_tokens"] += int(usage.get("output_tokens") or 0)
-        buckets[label]["dollars"] = round(buckets[label]["dollars"] + float(settlement.get("dollars") or 0), 6)
+        bucket = buckets[label]
+        usage = row.get("provider_usage") if isinstance(row.get("provider_usage"), Mapping) else None
+        settlement = row.get("settlement") if isinstance(row.get("settlement"), Mapping) else {}
+        known = usage is not None and settlement.get("dollars") is not None
+        if not known:
+            bucket["unknown"] = True
+            possible = settlement.get("possible_dollars")
+            if possible is None:
+                reservation = row.get("reservation") if isinstance(row.get("reservation"), Mapping) else {}
+                possible = reservation.get("dollars")
+            bucket["possible_dollars"] = round(bucket["possible_dollars"] + _number(possible), 6)
+            continue
+        settled = bucket["settled"]
+        settled["input_tokens"] += int(usage.get("input_tokens") or 0)
+        settled["output_tokens"] += int(usage.get("output_tokens") or 0)
+        settled["dollars"] = round(settled["dollars"] + float(settlement["dollars"]), 6)
+    if not saw:
+        return None
+    for bucket in buckets.values():
+        settled = bucket["settled"]
+        if bucket["unknown"]:
+            bucket["input_tokens"] = None
+            bucket["output_tokens"] = None
+            bucket["dollars"] = None
+        else:
+            bucket["input_tokens"] = settled["input_tokens"]
+            bucket["output_tokens"] = settled["output_tokens"]
+            bucket["dollars"] = settled["dollars"]
     return buckets
 
 
@@ -2194,7 +2335,7 @@ def exp_axial_w1(
     sdk_max_retries = force_sdk_max_retries(model, timeout=EXPERIMENT_REQUEST_TIMEOUT)
     axial_kwargs["axial_request_timeout"] = EXPERIMENT_REQUEST_TIMEOUT
     run_timeout = configured_timeout(model, EXPERIMENT_REQUEST_TIMEOUT)
-    current = startup_fingerprint(source, model, commit=commit, timeout=run_timeout)
+    current = startup_fingerprint(source, model, commit=commit, timeout=run_timeout, seed=int(seed))
     mismatched = fingerprint_differences(frozen_fingerprints, current)
     if mismatched:
         raise AxialError(
@@ -2435,11 +2576,41 @@ def exp_axial_w1(
             metrics["by_class"][name]["input_tokens"] = class_spend[name]["input_tokens"]
             metrics["by_class"][name]["output_tokens"] = class_spend[name]["output_tokens"]
             metrics["by_class"][name]["dollars"] = class_spend[name]["dollars"]
-        metrics["unattributed"] = class_spend["unattributed"]
+            metrics["by_class"][name]["settled_spend"] = dict(class_spend[name]["settled"])
+            metrics["by_class"][name]["possible_dollars"] = class_spend[name]["possible_dollars"]
+        unattributed = dict(class_spend["unattributed"])
+        unattributed["settled_spend"] = dict(unattributed["settled"])
+        metrics["unattributed"] = unattributed
+        metrics["overall"]["settled_spend"] = {
+            "input_tokens": sum(class_spend[name]["settled"]["input_tokens"] for name in class_spend),
+            "output_tokens": sum(class_spend[name]["settled"]["output_tokens"] for name in class_spend),
+            "dollars": round(sum(class_spend[name]["settled"]["dollars"] for name in class_spend), 6),
+        }
+        metrics["overall"]["possible_dollars"] = round(
+            sum(class_spend[name]["possible_dollars"] for name in class_spend),
+            6,
+        )
     report["metrics"] = metrics
     report["allowance_accounting"] = experiment_allowance_report(metadata, list(result.prompt_log or []))
-    if str(metadata.get("axial_stop") or "").startswith("provider_error"):
-        report["reason"] = str(metadata.get("axial_stop") or "")
+    axial_stop = str(metadata.get("axial_stop") or "")
+    relation_incomplete = str(metadata.get("relation_review_incomplete") or "")
+    unreviewed = metadata.get("relation_unreviewed_rows") or []
+    history = [item for item in (metadata.get("provider_error_history") or []) if isinstance(item, dict)]
+    if result.interrupted:
+        final_status = "interrupted"
+    elif axial_stop.startswith("provider_error") or relation_incomplete or unreviewed:
+        final_status = "incomplete"
+    else:
+        final_status = "completed"
+    if final_status == "completed":
+        final_stop = "" if str(metadata.get("stop") or "").startswith("provider_error") else str(metadata.get("stop") or "")
+    else:
+        final_stop = axial_stop or relation_incomplete or str(metadata.get("stop") or "")
+    report["status"] = final_status
+    report["stop"] = final_stop
+    report["provider_error_history"] = history
+    if final_status == "incomplete" and final_stop:
+        report["reason"] = final_stop
     if measured["dollars"] is not None:
         report["new_spend"]["dollars"] = measured["dollars"]
         report["new_spend"]["input_tokens"] = measured["input_tokens"]

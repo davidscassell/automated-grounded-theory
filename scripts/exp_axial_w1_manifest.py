@@ -85,6 +85,8 @@ def build_manifest(
         "timeout": recorded_timeout,
         "export_manifest": None,
         "model_config": model_config,
+        "temperature": 0.0,
+        "seed": 4401,
         "note": (
             "Pinned to the package repository HEAD. model_config uses the configured model, "
             "sdk_max_retries 0, and the request timeout, the same object the runtime hashes. "
