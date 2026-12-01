@@ -766,6 +766,18 @@ def test_prompt_log_empty_response_and_repair_failure_are_specific():
     )
     assert repaired[0]["reason"] == "parse_failed_after_schema_repair"
     assert unrepaired[0]["reason"] != repaired[0]["reason"]
+    never_sent = pair_outcomes(
+        [
+            {"from_id": "a", "to_id": "b", "evidence_class": "same_respondent"},
+            {"from_id": "c", "to_id": "d", "evidence_class": "same_respondent"},
+        ],
+        [],
+        [],
+        stop_reason="call_allowance",
+    )
+    assert {row["status"] for row in never_sent} == {"budget_blocked"}
+    assert {row["reason"] for row in never_sent} == {"call_allowance"}
+    assert "parse_failed" not in {row["reason"] for row in never_sent}
 
 
 def test_grounded_ignores_the_reviewer_and_downstream_eligibility():
@@ -783,7 +795,7 @@ def test_grounded_ignores_the_reviewer_and_downstream_eligibility():
             {"endpoint": "to", "anchored": True, "quote": "amber basalt here", "reason": ""},
         ],
         "supporting_cases": [
-            {"case_id": "cited", "both_endpoints": True, "passage_ids": ["p-cited"]},
+            {"case_id": "cited", "both_endpoints": True, "passage_ids": ["p-cited", "p-extra"]},
             {"case_id": "other", "both_endpoints": True, "passage_ids": ["p-other"]},
         ],
         "passage_id": "p-cited",
@@ -1095,6 +1107,23 @@ def test_exp_axial_w1_integration_gate(tmp_path):
     assert finished["metrics"]["overall"]["dollars"] == measured["dollars"]
     assert finished["new_spend"]["dollars"] == measured["dollars"]
     assert finished["new_spend"]["input_tokens"] == measured["input_tokens"]
+    by_class = finished["metrics"]["by_class"]
+    unattributed = finished["metrics"]["unattributed"]
+    assert (
+        by_class[CLASS_SAME]["input_tokens"]
+        + by_class[CLASS_LEXICAL]["input_tokens"]
+        + unattributed["input_tokens"]
+    ) == measured["input_tokens"]
+    assert (
+        by_class[CLASS_SAME]["dollars"]
+        + by_class[CLASS_LEXICAL]["dollars"]
+        + unattributed["dollars"]
+    ) == pytest.approx(measured["dollars"])
+    allowances = {row["stage"]: row for row in finished["allowance_accounting"]["stages"]}
+    assert allowances["axial_proposal"]["consumed"] <= allowances["axial_proposal"]["reserved"]
+    assert allowances["schema_repair"]["consumed"] <= allowances["schema_repair"]["reserved"]
+    assert allowances["statement_copy_retry"]["consumed"] <= allowances["statement_copy_retry"]["reserved"]
+    assert finished["allowance_accounting"]["within_allowance"] is True
 
 
 def test_candidate_manifest_pins_the_package_head(tmp_path):
@@ -1113,10 +1142,166 @@ def test_candidate_manifest_pins_the_package_head(tmp_path):
     assert payload["prompts"] == frozen["prompts"]
     assert payload["eligibility_rules"] == frozen["eligibility_rules"]
     assert payload["model"] == "grok-4.20-0309-non-reasoning"
+    assert str(payload["model_name"]).startswith("ChatXAI:")
     assert payload["sdk_max_retries"] == 0
-    assert payload["timeout"] == 120
+    assert payload["timeout"] == 300
     assert payload["export_manifest"] is None
     assert "unspecified" not in out.read_text(encoding="utf-8")
     assert payload["prices"]["input_usd_per_million"] == 1.25
     assert payload["prices"]["output_usd_per_million"] == 2.50
     assert "6766bd28fc27cf41" not in out.read_text(encoding="utf-8")
+
+
+def test_chatxai_transport_sends_one_request_when_the_server_errors():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from langchain_xai import ChatXAI
+
+    from automated_grounded_theory.exp_axial_w1 import force_sdk_max_retries, transport_sdk_retries
+
+    hits = {"n": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            hits["n"] += 1
+            body = b'{"error":{"message":"no","type":"server_error"}}'
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        model = ChatXAI(
+            model="grok-4.20-0309-non-reasoning",
+            api_key="dummy",
+            base_url=f"http://{host}:{port}/v1",
+            max_retries=2,
+            timeout=5,
+        )
+        assert model.root_client.max_retries == 2
+        recorded = force_sdk_max_retries(model, timeout=300)
+        assert recorded == 0
+        assert transport_sdk_retries(model) == 0
+        assert model.root_client.max_retries == 0
+        assert model.root_async_client.max_retries == 0
+        model.max_retries = 5
+        assert transport_sdk_retries(model) == 0
+        try:
+            model.invoke("hello")
+        except Exception:
+            pass
+        assert hits["n"] == 1
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+
+
+def test_manifest_model_config_matches_a_real_chatxai_client():
+    import importlib.util
+
+    from automated_grounded_theory.exp_axial_w1 import (
+        _sha,
+        build_experiment_model,
+        configured_timeout,
+        experiment_model_config,
+    )
+
+    spec = importlib.util.spec_from_file_location(
+        "exp_axial_w1_manifest",
+        Path("scripts/exp_axial_w1_manifest.py"),
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    build_manifest = module.build_manifest
+
+    client = build_experiment_model()
+    runtime = _sha(experiment_model_config(client, timeout=configured_timeout(client, 300)))
+    manifest = build_manifest(None, commit="offline-fixture")
+    assert manifest["model_config"] == runtime
+    assert str(manifest["model_name"]).startswith("ChatXAI:")
+    assert manifest["sdk_max_retries"] == 0
+    assert manifest["timeout"] == 300
+
+
+def test_a_quote_copy_retry_does_not_consume_the_last_proposal(tmp_path):
+    source, _quotes = _corpus()
+    history = tmp_path / "examined-history.json"
+    _history(history, [{"from_id": "s00", "to_id": "s01"}], [])
+    coder = _RejectingCoder(mode="accept")
+    frozen = json.loads(Path("tests/fixtures/exp_axial_w1_freeze.json").read_text(encoding="utf-8"))
+    report = exp_axial_w1(
+        source,
+        coder,
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+    )
+    outcomes = report["pair_outcomes"]
+    assert len(outcomes) == 12
+    assert all(row["status"] == "successfully_examined" for row in outcomes)
+    assert all(row["reason"] != "parse_failed" for row in outcomes)
+    retries = [
+        row for row in report["attempt_ledger"]
+        if row["stage"] == "statement_copy_retry" and row["status"] == "settled"
+    ]
+    proposals = [
+        row for row in report["attempt_ledger"]
+        if row["stage"] == "axial_proposal" and row["status"] == "settled"
+    ]
+    assert retries
+    assert len(proposals) == 12
+    allowances = {row["stage"]: row for row in report["allowance_accounting"]["stages"]}
+    assert allowances["statement_copy_retry"]["consumed"] >= 1
+    assert allowances["statement_copy_retry"]["consumed"] <= allowances["statement_copy_retry"]["reserved"]
+    assert allowances["axial_proposal"]["consumed"] == 12
+    assert allowances["axial_proposal"]["consumed"] <= allowances["axial_proposal"]["reserved"]
+
+
+def test_ledger_class_spend_adds_up_including_output():
+    from automated_grounded_theory.exp_axial_w1 import CLASS_LEXICAL, CLASS_SAME, ledger_class_spend
+
+    ledger = [
+        {
+            "status": "settled",
+            "stage": "axial_proposal",
+            "evidence_class": CLASS_SAME,
+            "provider_usage": {"input_tokens": 100, "output_tokens": 40},
+            "settlement": {"dollars": 0.000225},
+        },
+        {
+            "status": "settled",
+            "stage": "schema_repair",
+            "evidence_class": CLASS_LEXICAL,
+            "provider_usage": {"input_tokens": 50, "output_tokens": 10},
+            "settlement": {"dollars": 0.000087},
+        },
+        {
+            "status": "settled",
+            "stage": "axial_saturation_review",
+            "evidence_class": None,
+            "provider_usage": {"input_tokens": 20, "output_tokens": 5},
+            "settlement": {"dollars": 0.000037},
+        },
+    ]
+    buckets = ledger_class_spend(ledger)
+    assert buckets[CLASS_SAME]["input_tokens"] == 100
+    assert buckets[CLASS_SAME]["output_tokens"] == 40
+    assert buckets[CLASS_LEXICAL]["output_tokens"] == 10
+    assert buckets["unattributed"]["input_tokens"] == 20
+    assert (
+        buckets[CLASS_SAME]["dollars"]
+        + buckets[CLASS_LEXICAL]["dollars"]
+        + buckets["unattributed"]["dollars"]
+    ) == pytest.approx(0.000349)

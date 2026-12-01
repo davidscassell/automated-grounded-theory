@@ -55,7 +55,9 @@ LEXICAL_ELIGIBILITY_STATEMENT = (
     "It still governs whether a finished relationship is downstream-eligible."
 )
 EXPERIMENT_MODEL_NAME = "grok-4.20-0309-non-reasoning"
-DEFAULT_REQUEST_TIMEOUT = 120.0
+# Frozen client timeout. The package default for other graphs stays 120.
+EXPERIMENT_REQUEST_TIMEOUT = 300.0
+DEFAULT_REQUEST_TIMEOUT = EXPERIMENT_REQUEST_TIMEOUT
 FROZEN_TOKEN_PRICES = {
     "input_usd_per_million": INPUT_USD_PER_MILLION,
     "output_usd_per_million": OUTPUT_USD_PER_MILLION,
@@ -164,11 +166,60 @@ def _as_book(codebook: Any) -> dict[str, dict]:
     return _book(codebook)
 
 
-def force_sdk_max_retries(model: Any) -> int:
-    """Set the chat model's own retry count to 0. Refuse when that does not hold.
+def _consider_sdk_client(obj: Any, found: list[Any], seen: set[int], depth: int = 0) -> None:
+    if obj is None or depth > 5 or id(obj) in seen:
+        return
+    seen.add(id(obj))
+    if hasattr(obj, "max_retries") and (hasattr(obj, "base_url") or hasattr(obj, "_base_url")):
+        found.append(obj)
+    inner = getattr(obj, "_client", None)
+    if inner is not None and inner is not obj:
+        _consider_sdk_client(inner, found, seen, depth + 1)
 
-    ``provider_max_attempts`` only covers this package's limiter. LangChain
-    chat models retry on their own (``max_retries``, often 2) unless this is 0.
+
+def sdk_transport_clients(model: Any) -> list[Any]:
+    """OpenAI/xAI SDK clients that actually send HTTP. Not the LangChain wrapper."""
+    found: list[Any] = []
+    seen: set[int] = set()
+    for name in ("root_client", "root_async_client", "client", "async_client"):
+        _consider_sdk_client(getattr(model, name, None), found, seen)
+    return found
+
+
+def transport_sdk_retries(model: Any) -> int | None:
+    """Retry count on the transport client. None when this model has no SDK client."""
+    clients = sdk_transport_clients(model)
+    if not clients:
+        return None
+    values = []
+    for client in clients:
+        try:
+            values.append(int(client.max_retries))
+        except (TypeError, ValueError):
+            return None
+    return max(values) if values else None
+
+
+def transport_timeout(model: Any) -> float | None:
+    """Timeout on the transport client, in seconds."""
+    for client in sdk_transport_clients(model):
+        value = getattr(client, "timeout", None)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            return float(value)
+        read = getattr(value, "read", None)
+        if isinstance(read, (int, float)) and not isinstance(read, bool):
+            return float(read)
+    return None
+
+
+def force_sdk_max_retries(model: Any, *, timeout: float | None = None) -> int:
+    """Make the HTTP client send exactly one attempt, and set its timeout.
+
+    The LangChain wrapper's ``max_retries`` is not the client that retries.
+    The OpenAI/xAI SDK client inside ChatXAI is. The value returned here is
+    read back from that transport client when one exists.
     """
     if model is None or isinstance(model, str):
         raise AxialError(
@@ -183,16 +234,48 @@ def force_sdk_max_retries(model: Any) -> int:
             raise AxialError(
                 "exp-axial-w1 refused to start. The chat model's max_retries could not be set to 0."
             ) from exc
-    current = getattr(model, "max_retries", None)
-    if current != 0:
+    if timeout is not None:
+        for name in ("request_timeout", "timeout"):
+            fields = getattr(type(model), "model_fields", {})
+            if name in fields or hasattr(model, name):
+                try:
+                    setattr(model, name, float(timeout))
+                except Exception:
+                    pass
+    for client in sdk_transport_clients(model):
+        try:
+            client.max_retries = 0
+        except Exception as exc:
+            raise AxialError(
+                "exp-axial-w1 refused to start. The SDK transport client's max_retries could not be set to 0."
+            ) from exc
+        if timeout is not None:
+            try:
+                client.timeout = float(timeout)
+            except Exception as exc:
+                raise AxialError(
+                    "exp-axial-w1 refused to start. The SDK transport client's timeout could not be set."
+                ) from exc
+    recorded = transport_sdk_retries(model)
+    if recorded is None:
+        current = getattr(model, "max_retries", None)
+        if current != 0:
+            raise AxialError(
+                f"exp-axial-w1 refused to start. SDK max_retries is {current!r}, not 0."
+            )
+        return 0
+    if recorded != 0:
         raise AxialError(
-            f"exp-axial-w1 refused to start. SDK max_retries is {current!r}, not 0."
+            f"exp-axial-w1 refused to start. The transport client max_retries is {recorded}, not 0."
         )
-    return 0
+    return recorded
 
 
 def configured_timeout(model: Any, requested: float | None) -> float | None:
-    """The timeout that belongs in the model fingerprint."""
+    """Timeout recorded from the transport client, otherwise the requested value."""
+    found = transport_timeout(model) if model is not None and not isinstance(model, str) else None
+    if found is not None:
+        return found
     if model is not None and not isinstance(model, str):
         for name in ("timeout", "request_timeout"):
             value = getattr(model, name, None)
@@ -203,6 +286,20 @@ def configured_timeout(model: Any, requested: float | None) -> float | None:
     if requested is None:
         return None
     return float(requested)
+
+
+def build_experiment_model(
+    name: str = EXPERIMENT_MODEL_NAME,
+    *,
+    timeout: float = EXPERIMENT_REQUEST_TIMEOUT,
+    api_key: str = "offline-no-call",
+) -> Any:
+    """A real ChatXAI client configured offline. This does not call the API."""
+    from langchain_xai import ChatXAI
+
+    model = ChatXAI(model=name, api_key=api_key, max_retries=2, timeout=float(timeout))
+    force_sdk_max_retries(model, timeout=float(timeout))
+    return model
 
 
 def experiment_model_config(model: Any, *, timeout: float | None) -> dict[str, Any]:
@@ -218,7 +315,8 @@ def experiment_model_config(model: Any, *, timeout: float | None) -> dict[str, A
     else:
         described = describe_model(model)
         settings = chat_model_settings(model)
-        current = getattr(model, "max_retries", 0)
+        recorded = transport_sdk_retries(model)
+        current = recorded if recorded is not None else getattr(model, "max_retries", 0)
         try:
             retries = int(current)
         except (TypeError, ValueError):
@@ -892,8 +990,9 @@ def _evidence_failure_reasons(row: Mapping[str, Any]) -> list[str]:
 def _supporting_case_counts(rows: Sequence[Mapping[str, Any]]) -> tuple[int | None, int | None]:
     """All supporting cases, and cases that newly support the relationship.
 
-    A case is additional when it quotes both endpoints and is not only the
-    passage the proposal cites. Cases that merely carry one endpoint code
+    A case is additional when it quotes both endpoints and is not the cited
+    case. A case that contains the cited passage is the cited case even when
+    that case also has other passages. Cases that carry only one endpoint
     are not new support for the link.
     """
     known = False
@@ -912,7 +1011,7 @@ def _supporting_case_counts(rows: Sequence[Mapping[str, Any]]) -> tuple[int | No
             if case.get("both_endpoints") is not True:
                 continue
             passage_ids = {str(item) for item in (case.get("passage_ids") or []) if str(item)}
-            if cited and passage_ids and passage_ids <= {cited}:
+            if cited and cited in passage_ids:
                 continue
             additional += 1
     if not known:
@@ -1279,6 +1378,7 @@ def reserve_attempt(
     payload_fingerprint: str,
     output_allowance: int | None = None,
     attempt_id: str | None = None,
+    evidence_class: str | None = None,
 ) -> dict[str, Any]:
     """Hold input plus maximum output cost before a billable attempt is sent.
 
@@ -1308,6 +1408,7 @@ def reserve_attempt(
             "reservation": None,
             "settlement": None,
             "overshoot": None,
+            "evidence_class": evidence_class or None,
         })
     dollars = round(_worst_case_call_cost(pricing, bound_input, allowance), 6)
     return _append_attempt(metadata, {
@@ -1325,6 +1426,7 @@ def reserve_attempt(
             "dollars": dollars,
         },
         "settlement": None,
+        "evidence_class": evidence_class or None,
     })
 
 
@@ -1564,6 +1666,28 @@ def _pair_record(pair: Mapping[str, Any]) -> dict[str, str]:
     return {"from_id": key[0], "to_id": key[1]}
 
 
+def pair_evidence_class(metadata: Mapping[str, Any], pairs: Sequence[Any]) -> str | None:
+    """The one class shared by these pairs. Mixed or unknown pairs stay unattributed."""
+    spec = _experiment_spec(metadata)
+    if spec is None:
+        return None
+    by_pair = {}
+    for row in spec.get("round") or []:
+        if isinstance(row, Mapping):
+            by_pair[_pair_key(row)] = str(row.get("evidence_class") or row.get("band") or "")
+    labels = []
+    for pair in pairs or []:
+        if not isinstance(pair, Mapping):
+            continue
+        label = by_pair.get(_pair_key(pair))
+        if label:
+            labels.append(label)
+    unique = {label for label in labels if label}
+    if len(unique) == 1:
+        return next(iter(unique))
+    return None
+
+
 def note_provider_spend(metadata: dict[str, Any], usage: Mapping[str, Any] | None, *, stage: str = "axial_proposal") -> None:
     """Settlement is recorded at dispatch. This hook must not charge the attempt again."""
     del metadata, usage, stage
@@ -1571,12 +1695,16 @@ def note_provider_spend(metadata: dict[str, Any], usage: Mapping[str, Any] | Non
 
 def _allowances_for(same: int, lexical: int) -> dict[str, int]:
     calls = workload_calls(same, lexical)
+    proposals = int(calls["axial_proposal"])
+    retries = int(calls["statement_copy_retry"])
+    counters = int(calls["axial_counterexample_required"])
     return {
-        "axial_proposal": int(calls["axial_proposal"]),
-        "statement_copy_retry": int(calls["statement_copy_retry"]),
-        "axial_counterexample": int(calls["axial_counterexample_required"]),
+        "axial_proposal": proposals,
+        "statement_copy_retry": retries,
+        "axial_counterexample": counters,
         "axial_relation_review": int(calls["axial_relation_review_required"]),
         "axial_saturation_review": int(calls["axial_saturation_review"]),
+        "schema_repair": max(0, CODING_CALLS - proposals - retries - counters),
     }
 
 
@@ -1734,8 +1862,7 @@ def pair_outcomes(
                 put(key, "budget_blocked", stop_reason or "budget_blocked")
     for key in order:
         if key not in status:
-            why = "parse_failed_after_schema_repair" if key in repair_validated else "parse_failed"
-            put(key, "failed", why)
+            put(key, "budget_blocked", stop_reason if stop_reason in budget_reasons else "call_allowance")
     for key in order:
         if status.get(key) == "failed" and key in repair_validated:
             reasons[key] = "parse_failed_after_schema_repair"
@@ -1846,6 +1973,85 @@ def ledger_measured_spend(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+def ledger_class_spend(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Settled input, output, and dollars by pair class, plus an unattributed bucket.
+
+    The buckets add up to the overall measured spend. Unknown usage returns null.
+    """
+    overall = ledger_measured_spend(rows)
+    if overall["dollars"] is None:
+        return None
+    buckets = {
+        CLASS_SAME: {"input_tokens": 0, "output_tokens": 0, "dollars": 0.0},
+        CLASS_LEXICAL: {"input_tokens": 0, "output_tokens": 0, "dollars": 0.0},
+        "unattributed": {"input_tokens": 0, "output_tokens": 0, "dollars": 0.0},
+    }
+    for row in rows:
+        if str(row.get("status") or "") not in DISPATCHED_ATTEMPT:
+            continue
+        usage = row.get("provider_usage") if isinstance(row.get("provider_usage"), Mapping) else {}
+        settlement = row.get("settlement") if isinstance(row.get("settlement"), Mapping) else {}
+        label = str(row.get("evidence_class") or "")
+        if label not in {CLASS_SAME, CLASS_LEXICAL}:
+            label = "unattributed"
+        buckets[label]["input_tokens"] += int(usage.get("input_tokens") or 0)
+        buckets[label]["output_tokens"] += int(usage.get("output_tokens") or 0)
+        buckets[label]["dollars"] = round(buckets[label]["dollars"] + float(settlement.get("dollars") or 0), 6)
+    return buckets
+
+
+def experiment_allowance_report(metadata: Mapping[str, Any], prompt_log: Sequence[Any]) -> dict[str, Any]:
+    """Schema repairs are their own stage. No reserved stage is over 100% consumed."""
+    reserved_source = metadata.get("allowance_reserved") if isinstance(metadata.get("allowance_reserved"), Mapping) else {}
+    spec = _experiment_spec(metadata)
+    allowances = spec.get("allowances") if isinstance(spec, Mapping) and isinstance(spec.get("allowances"), Mapping) else {}
+    reserved = dict(reserved_source)
+    if "schema_repair" not in reserved and allowances.get("schema_repair") is not None:
+        reserved["schema_repair"] = int(allowances["schema_repair"])
+    consumed = {name: 0 for name in (
+        "axial_proposal",
+        "statement_copy_retry",
+        "schema_repair",
+        "axial_counterexample",
+        "axial_relation_review",
+        "axial_saturation_review",
+    )}
+    for row in prompt_log or []:
+        if not isinstance(row, Mapping):
+            continue
+        status = str(row.get("status") or "")
+        if status in {"omitted", "deferred", "refused", "not_sent", "reused"}:
+            continue
+        kind = str(row.get("kind") or row.get("checkpoint") or "")
+        if kind == "schema_repair" or row.get("repairs_kind"):
+            if kind == "schema_repair":
+                consumed["schema_repair"] += 1
+                continue
+        if row.get("statement_copy_retry") is True or kind == "statement_copy_retry":
+            consumed["statement_copy_retry"] += 1
+        elif kind == "axial_proposal":
+            consumed["axial_proposal"] += 1
+        elif kind == "axial_counterexample":
+            consumed["axial_counterexample"] += 1
+        elif kind in {"axial_relation_review", "axial_saturation_review"} or row.get("checkpoint") in {
+            "axial_relation_review",
+            "axial_saturation_review",
+        }:
+            name = kind if kind in consumed else str(row.get("checkpoint") or "")
+            if name in consumed:
+                consumed[name] += 1
+    stages = []
+    for name, used in consumed.items():
+        reserved_n = None if reserved.get(name) is None else int(reserved.get(name))
+        stages.append({
+            "stage": name,
+            "reserved": reserved_n,
+            "consumed": used,
+            "within_allowance": reserved_n is None or used <= reserved_n,
+        })
+    return {"stages": stages, "within_allowance": all(row["within_allowance"] for row in stages)}
+
+
 def _overshoot_report(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
     flagged = []
     for row in rows:
@@ -1906,13 +2112,9 @@ def exp_axial_w1(
         raise AxialError("exp-axial-w1 does not change pattern_min_cases.")
     if bool(axial_kwargs.get("one_document_one_respondent", False)):
         raise AxialError("exp-axial-w1 keeps one_document_one_respondent off.")
-    sdk_max_retries = force_sdk_max_retries(model)
-    requested_timeout = axial_kwargs.get("axial_request_timeout", DEFAULT_REQUEST_TIMEOUT)
-    try:
-        requested_timeout_n = float(requested_timeout)
-    except (TypeError, ValueError):
-        requested_timeout_n = DEFAULT_REQUEST_TIMEOUT
-    run_timeout = configured_timeout(model, requested_timeout_n)
+    sdk_max_retries = force_sdk_max_retries(model, timeout=EXPERIMENT_REQUEST_TIMEOUT)
+    axial_kwargs["axial_request_timeout"] = EXPERIMENT_REQUEST_TIMEOUT
+    run_timeout = configured_timeout(model, EXPERIMENT_REQUEST_TIMEOUT)
     current = startup_fingerprint(source, model, commit=commit, timeout=run_timeout)
     mismatched = fingerprint_differences(frozen_fingerprints, current)
     if mismatched:
@@ -2144,7 +2346,15 @@ def exp_axial_w1(
     metrics["overall"]["input_tokens"] = measured["input_tokens"]
     metrics["overall"]["output_tokens"] = measured["output_tokens"]
     metrics["overall"]["dollars"] = measured["dollars"]
+    class_spend = ledger_class_spend(ledger)
+    if class_spend is not None:
+        for name in (CLASS_SAME, CLASS_LEXICAL):
+            metrics["by_class"][name]["input_tokens"] = class_spend[name]["input_tokens"]
+            metrics["by_class"][name]["output_tokens"] = class_spend[name]["output_tokens"]
+            metrics["by_class"][name]["dollars"] = class_spend[name]["dollars"]
+        metrics["unattributed"] = class_spend["unattributed"]
     report["metrics"] = metrics
+    report["allowance_accounting"] = experiment_allowance_report(metadata, list(result.prompt_log or []))
     if measured["dollars"] is not None:
         report["new_spend"]["dollars"] = measured["dollars"]
         report["new_spend"]["input_tokens"] = measured["input_tokens"]

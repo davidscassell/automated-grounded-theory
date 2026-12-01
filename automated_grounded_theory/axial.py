@@ -4765,6 +4765,7 @@ async def _structured_call(
     attempt_repair: bool = True,
     repairs_kind: str | None = None,
     spend_stage: str | None = None,
+    evidence_class: str | None = None,
 ) -> dict[str, Any]:
     """One structured provider call.
 
@@ -4799,6 +4800,7 @@ async def _structured_call(
         guard_estimate,
         payload_fingerprint=payload_fingerprint({"stage": ledger_stage, "messages": fingerprint_rows}),
         output_allowance=_output_allowance(pricing_stage),
+        evidence_class=evidence_class,
     )
     attempt_id = str(held.get("attempt_id") or "")
     tracked = str(held.get("status") or "") == "reserved"
@@ -5168,6 +5170,7 @@ async def _repair_visit(
     stage: str,
     original_raw: str,
     repairs_kind: str,
+    evidence_class: str | None = None,
 ) -> dict[str, Any]:
     """One repair visit. An over-budget or refused repair does not call the model."""
     fitted, local = _repair_over_request_budget(metadata, schema, messages, original_raw=original_raw)
@@ -5183,6 +5186,7 @@ async def _repair_visit(
         stage=stage,
         attempt_repair=False,
         repairs_kind=repairs_kind,
+        evidence_class=evidence_class,
     )
     if getattr(schema, "__name__", "") == "AxialProposalBatch":
         recovered = _recovered_proposal_batch(result)
@@ -6264,6 +6268,8 @@ def _proposal_slot_open(metadata: Mapping[str, Any], used: int) -> bool:
         if coding_ceiling and used >= coding_ceiling:
             return False
         return True
+    if isinstance(procedure.get("exp_axial_w1"), Mapping) and procedure["exp_axial_w1"].get("enabled"):
+        return int(metadata.get("exp_proposal_sends") or 0) < int(procedure.get("propose_calls") or 0)
     return used < int(procedure.get("propose_calls") or 0)
 
 
@@ -6428,6 +6434,8 @@ def _propose_node(runtime: AxialRuntime):
                 messages = _repair_messages(proposal_hold)
                 original_raw = str(proposal_hold.get("raw_response") or "")
                 proposal_hold = None
+                from automated_grounded_theory.exp_axial_w1 import pair_evidence_class
+
                 result = await _repair_visit(
                     runtime,
                     metadata,
@@ -6436,6 +6444,7 @@ def _propose_node(runtime: AxialRuntime):
                     stage="coding",
                     original_raw=original_raw,
                     repairs_kind="axial_proposal",
+                    evidence_class=pair_evidence_class(metadata, sent_chunk),
                 )
             else:
                 window = list(pending[:batch])
@@ -6584,7 +6593,7 @@ def _propose_node(runtime: AxialRuntime):
             if not sent_chunk:
                 break
             if result is None:
-                from automated_grounded_theory.exp_axial_w1 import note_provider_spend, proposal_gate
+                from automated_grounded_theory.exp_axial_w1 import note_provider_spend, pair_evidence_class, proposal_gate
 
                 gated = proposal_gate(metadata, payload, estimate)
                 if gated is not None:
@@ -6598,6 +6607,7 @@ def _propose_node(runtime: AxialRuntime):
                         metadata=metadata,
                         stage="coding",
                         attempt_repair=False,
+                        evidence_class=pair_evidence_class(metadata, sent_chunk),
                     )
                     note_provider_spend(metadata, result.get("usage") if isinstance(result, Mapping) else None)
             _log_call_audits(
@@ -6657,6 +6667,8 @@ def _propose_node(runtime: AxialRuntime):
                     pending = []
                 break
             used += 1
+            if isinstance(procedure.get("exp_axial_w1"), Mapping) and procedure["exp_axial_w1"].get("enabled"):
+                metadata["exp_proposal_sends"] = int(metadata.get("exp_proposal_sends") or 0) + 1
             _remember_pairs(accounting["attempted"], sent_chunk)
             from_transfer = bool(reallocated or metadata.get("reallocation_open"))
             _append_axial_event(
@@ -6753,7 +6765,11 @@ def _propose_node(runtime: AxialRuntime):
                 )
                 retry_slots = int(procedure.get("statement_copy_retry_calls") or 0)
                 proposal_slots = int(procedure.get("propose_calls") or 0)
-                retry_call_room = used < proposal_slots + retry_slots and (not coding_ceiling or used < coding_ceiling)
+                if isinstance(procedure.get("exp_axial_w1"), Mapping) and procedure["exp_axial_w1"].get("enabled"):
+                    retries_sent = int(diagnostics.get("statement_copy_retries") or 0)
+                    retry_call_room = retries_sent < retry_slots and (not coding_ceiling or used < coding_ceiling)
+                else:
+                    retry_call_room = used < proposal_slots + retry_slots and (not coding_ceiling or used < coding_ceiling)
                 if retry_call_room and token_room and dollar_calls >= 1:
                     retry_payload = dict(payload)
                     retry_payload["statement_copy_retry"] = True
@@ -6765,6 +6781,8 @@ def _propose_node(runtime: AxialRuntime):
                         "A restated quote is still invalid."
                     )
                     retry_messages = _messages("axial_proposal", retry_payload)
+                    from automated_grounded_theory.exp_axial_w1 import pair_evidence_class
+
                     retry_result = await _structured_call(
                         runtime,
                         AxialProposalBatch,
@@ -6774,6 +6792,7 @@ def _propose_node(runtime: AxialRuntime):
                         stage="coding",
                         attempt_repair=False,
                         spend_stage="statement_copy_retry",
+                        evidence_class=pair_evidence_class(metadata, sent_chunk),
                     )
                     _log_call_audits(logs, retry_result["audits"], extra={"statement_copy_retry": True})
                     used += 1
@@ -7641,11 +7660,19 @@ def _counterexample_node(runtime: AxialRuntime):
                     relationship_id=str((chunk[0] if chunk else {}).get("relationship_id") or ""),
                     estimated_input_tokens=estimate,
                 )
+                from automated_grounded_theory.exp_axial_w1 import pair_evidence_class
+
+                counter_pairs = []
+                for item in chunk:
+                    relationship = by_id.get(str(item.get("relationship_id") or ""))
+                    if isinstance(relationship, Mapping):
+                        counter_pairs.append(relationship)
                 result = await _structured_call(
                     runtime,
                     AxialCounterexampleBatch,
                     messages,
                     kind="axial_counterexample",
+                    evidence_class=pair_evidence_class(metadata, counter_pairs),
                     metadata=metadata,
                     stage="coding",
                     attempt_repair=False,
@@ -12937,6 +12964,11 @@ async def aaxial_code(
                 (procedure.get("exp_axial_w1") or {}).get("allowances", {}).get("axial_saturation_review")
                 if isinstance(procedure.get("exp_axial_w1"), Mapping)
                 else procedure.get("max_decision_calls") or 0
+            ),
+            "schema_repair": (
+                (procedure.get("exp_axial_w1") or {}).get("allowances", {}).get("schema_repair")
+                if isinstance(procedure.get("exp_axial_w1"), Mapping)
+                else None
             ),
             "axial_core_review": procedure.get("max_core_review_calls"),
         },

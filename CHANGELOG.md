@@ -2,7 +2,11 @@
 
 ## 0.9.45
 
-- `exp-axial-w1` forces the chat model's `max_retries` to 0 before startup and refuses to run when that does not hold. The model fingerprint includes `sdk_max_retries` and the request timeout. `provider_max_attempts` remains 1.
+- `exp-axial-w1` forces `max_retries` to 0 on the OpenAI/xAI transport client inside the chat model, reads that value back from the transport, and refuses to run when it is not 0. The client timeout is set to 300 seconds. The model fingerprint includes both. `provider_max_attempts` remains 1.
+- Quote-copy retries spend the retry allowance, not proposal slots. A pair that was never sent is `budget_blocked` with the real reason, not `parse_failed`. Schema repairs have their own allowance.
+- Per-class tokens and dollars come from settled ledger attempts, including output. Attempts with no single class are `unattributed`, and the buckets add up to the overall total.
+- `additional_supporting_cases` excludes the cited case, including when that case has other passages.
+- The eligibility-rules fingerprint includes `policy_version`, so a frozen fingerprint from an earlier package version has to be regenerated.
 - A grounded assertion is an anchored, validated quote that meets the evidence-tier rules. The reviewer's decision and `downstream_eligible` are not that count. Accepted, rejected, downstream-eligible, and supporting-case counts are reported separately, overall and by class. `downstream_eligible` is unchanged.
 - Overall input tokens and dollars are the attempt ledger across every stage. A missing provider usage leaves those figures null.
 - `scripts/exp_axial_w1_manifest.py` hashes the configured model (`grok-4.20-0309-non-reasoning` by default), `sdk_max_retries` 0, and the timeout, using the same model-config object as the run.
