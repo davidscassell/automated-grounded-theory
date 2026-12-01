@@ -555,7 +555,7 @@ Package 0.9.44 is a reporting and accounting release. `call_usage` lists proposa
 
 `policy_version` was `0.9.44`.
 
-Package 0.9.45 keeps `exp_axial_w1` opt-in. The chat model's `max_retries` is forced to 0 and, with the request timeout, is part of the model fingerprint. A grounded assertion is an anchored, validated quote under the evidence-tier rules, counted without the reviewer's decision and apart from `downstream_eligible`. Overall tokens and dollars come from the attempt ledger. A reservation is the stage ceiling, and usage above it is flagged. `pattern_min_cases` stays 2. No LLM judge is added. The note is [exp-axial-w1.md](exp-axial-w1.md).
+Package 0.9.45 keeps `exp_axial_w1` opt-in. The chat model's `max_retries` is forced to 0 and, with the request timeout, is part of the model fingerprint. A grounded assertion is an anchored, validated quote under the evidence-tier rules, counted without the reviewer's decision and apart from `downstream_eligible`. Overall tokens and dollars come from the attempt ledger. A reservation is the stage ceiling, and usage above it is flagged. The schema-repair allowance is enforced and included in the preflight. An HTTP 500 or 429 returns `incomplete` and keeps that attempt as possible spend, with no added retry. `pattern_min_cases` stays 2. No LLM judge is added. The note is [exp-axial-w1.md](exp-axial-w1.md).
 
 `policy_version` is `0.9.45`.
 

@@ -159,7 +159,23 @@ class _RejectingCoder(FakeAxialCoder):
         ])
 
     def with_structured_output(self, schema, **kwargs):
-        if self.mode != "gate":
+        if self.mode in {"provider_500", "provider_429"}:
+            from langchain_core.runnables import RunnableLambda
+
+            code = 500 if self.mode == "provider_500" else 429
+            inner = super().with_structured_output(schema, **kwargs)
+            parent = self
+
+            def _raise_once(_messages):
+                if parent.call_count == 0:
+                    parent.call_count += 1
+                    error = RuntimeError(f"HTTP {code}")
+                    error.status_code = code
+                    raise error
+                return inner.invoke(_messages)
+
+            return RunnableLambda(_raise_once)
+        if self.mode not in {"gate", "all_malformed"}:
             return super().with_structured_output(schema, **kwargs)
         from langchain_core.messages import AIMessage
         from langchain_core.runnables import RunnableLambda
@@ -183,6 +199,10 @@ class _RejectingCoder(FakeAxialCoder):
                 if "REPAIR THIS OUTPUT" in text:
                     parent.repair_calls += 1
                     parsed = parent.proposals(body)
+                elif parent.mode == "all_malformed":
+                    parent.proposal_calls += 1
+                    raw = AIMessage(content="this is not valid schema output", usage_metadata=usage)
+                    return {"raw": raw, "parsed": None, "parsing_error": ValueError("malformed schema output")}
                 else:
                     parent.proposal_calls += 1
                     if parent.proposal_calls == 1:
@@ -198,7 +218,7 @@ class _RejectingCoder(FakeAxialCoder):
             elif name == "AxialCounterexampleBatch":
                 parent.counter_calls += 1
                 parsed = parent.counterexamples(body)
-                if parent.counter_calls == 1:
+                if parent.counter_calls == 1 and parent.mode == "gate":
                     # Settles near $0.56, under the $0.60 cap, so the next reservation hits the $0.55 kill guard.
                     usage = {"input_tokens": 448_000, "output_tokens": 20, "total_tokens": 448_020}
             elif name == "AxialRelationDecisions":
@@ -260,12 +280,23 @@ def test_preflight_for_the_full_draw_and_the_reduction():
     assert fitted["calls"]["axial_relation_review"] == 12
     assert fitted["counterexample_required_but_blocked"] == 0
     assert fitted["relation_review_shortfall"] == 0
-    assert fitted["coding_calls"] == 30
-    assert fitted["total_calls"] == 43
-    assert fitted["total_input_tokens"] == 258_000
-    assert fitted["total_output_tokens"] == 37_681
-    assert fitted["output_dollars"] == pytest.approx(0.094202)
-    assert fitted["dollars"] == pytest.approx(0.416702)
+    assert fitted["calls"]["schema_repair"] == 6
+    assert fitted["coding_calls"] == 36
+    assert fitted["coding_input_tokens"] == 216_000
+    assert fitted["total_calls"] == 49
+    assert fitted["total_input_tokens"] == 294_000
+    assert fitted["total_output_tokens"] == 46_483
+    assert fitted["output_dollars"] == pytest.approx(0.116207)
+    assert fitted["dollars"] == pytest.approx(0.483707)
+    assert fitted["dollars"] < 0.55
+    assert fitted["fits_kill_guard"] is True
+    assert original["calls"]["schema_repair"] == 0
+    assert original["fits_kill_guard"] is False
+    assert "kill_guard" in original["reasons"]
+    over = preflight_workload(8, 4, per_call_input=20_000)
+    assert over["fits_kill_guard"] is False
+    assert "kill_guard" in over["reasons"]
+    assert over["fits"] is False
     assert reduced["original"]["pairs"] == 24
 
 
@@ -468,8 +499,11 @@ def test_exp_axial_w1_unexamined_single_document_round(tmp_path):
     assert report["preflight"]["original"]["total_input_tokens"] == 366_000
     assert report["preflight"]["original"]["output_dollars"] is not None
     assert report["preflight"]["original"]["prices"]["output_usd_per_million"] == 2.50
-    assert report["preflight"]["reduced"]["coding_calls"] == 30
-    assert report["preflight"]["reduced"]["coding_input_tokens"] == 180_000
+    assert report["preflight"]["reduced"]["coding_calls"] == 36
+    assert report["preflight"]["reduced"]["coding_input_tokens"] == 216_000
+    assert report["preflight"]["reduced"]["total_calls"] == 49
+    assert report["preflight"]["reduced"]["dollars"] == pytest.approx(0.483707)
+    assert report["preflight"]["reduced"]["fits_kill_guard"] is True
     assert report["preflight"]["reduced"]["total_calls"] > 36
     assert report["preflight"]["reduced"]["total_input_tokens"] > 216_000
     assert report["preflight"]["reduced_scope"]["same_respondent"] == 8
@@ -795,8 +829,9 @@ def test_grounded_ignores_the_reviewer_and_downstream_eligibility():
             {"endpoint": "to", "anchored": True, "quote": "amber basalt here", "reason": ""},
         ],
         "supporting_cases": [
-            {"case_id": "cited", "both_endpoints": True, "passage_ids": ["p-cited", "p-extra"]},
-            {"case_id": "other", "both_endpoints": True, "passage_ids": ["p-other"]},
+            {"case_id": "r1", "respondent_id": "r1", "document_id": "d1", "both_endpoints": True, "passage_ids": ["p-cited"]},
+            {"case_id": "same-document", "document_id": "d1", "both_endpoints": True, "passage_ids": ["p-other"]},
+            {"case_id": "r2", "respondent_id": "r2", "document_id": "d2", "both_endpoints": True, "passage_ids": ["p-new"]},
         ],
         "passage_id": "p-cited",
     }
@@ -817,7 +852,7 @@ def test_grounded_ignores_the_reviewer_and_downstream_eligibility():
     assert overall["reviewer_accepted"] == 0
     assert overall["reviewer_rejected"] == 1
     assert overall["downstream_eligible"] == 0
-    assert overall["supporting_cases"] == 2
+    assert overall["supporting_cases"] == 3
     assert overall["additional_supporting_cases"] == 1
     reasons = overall["eligibility_failures_by_reason"]
     assert "ineligible" not in reasons
@@ -1305,3 +1340,123 @@ def test_ledger_class_spend_adds_up_including_output():
         + buckets[CLASS_LEXICAL]["dollars"]
         + buckets["unattributed"]["dollars"]
     ) == pytest.approx(0.000349)
+
+
+def _assert_allowances_within_reserve(report):
+    sources = (
+        report["allowance_accounting"]["stages"],
+        report["result"].metadata["allowance_accounting"]["stages"],
+    )
+    for stages in sources:
+        for row in stages:
+            reserved = row.get("reserved")
+            if reserved is None:
+                continue
+            assert int(row.get("consumed") or 0) <= int(reserved)
+            if "within_allowance" in row:
+                assert row["within_allowance"] is True
+
+
+def _offline_common(tmp_path):
+    source, _quotes = _corpus()
+    history = tmp_path / "examined-history.json"
+    _history(history, [], [])
+    frozen = json.loads(Path("tests/fixtures/exp_axial_w1_freeze.json").read_text(encoding="utf-8"))
+    return source, history, frozen
+
+
+@pytest.mark.parametrize("mode,code", [("provider_500", 500), ("provider_429", 429)])
+def test_provider_error_settles_possible_spend_and_resume_keeps_it(tmp_path, mode, code):
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    source, history, frozen = _offline_common(tmp_path)
+    coder = _RejectingCoder(mode=mode)
+    saver = InMemorySaver()
+    thread = f"provider-{code}"
+    report = exp_axial_w1(
+        source,
+        coder,
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+        checkpointer=saver,
+        thread_id=thread,
+    )
+    assert report["status"] == "incomplete"
+    assert report["reason"] == f"provider_error_{code}"
+    assert report["provider_max_attempts"] == 1
+    assert coder.call_count == 1
+    failed = [row for row in report["attempt_ledger"] if row.get("status") == "failed"]
+    assert len(failed) == 1
+    row = failed[0]
+    assert row["reason"] == f"provider_error_{code}"
+    assert row["spend"] == "unknown/possible"
+    assert row["provider_usage"] is None
+    assert row["settlement"]["dollars"] is None
+    assert row["settlement"]["possible_dollars"] == row["reservation"]["dollars"]
+    assert report["new_spend"]["dollars"] is None
+    assert report["new_spend"]["possible_dollars"] == row["reservation"]["dollars"]
+    matched = [
+        item for item in report["pair_outcomes"]
+        if item["status"] == "failed" and item["reason"] == f"provider_error_{code}"
+    ]
+    assert len(matched) == 1
+    assert any(item["status"] == "budget_blocked" and item["reason"] == f"provider_error_{code}" for item in report["pair_outcomes"])
+    attempt_id = row["attempt_id"]
+    possible = row["settlement"]["possible_dollars"]
+    resumed = exp_axial_w1(
+        source,
+        coder,
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+        checkpointer=saver,
+        thread_id=thread,
+        resuming=True,
+    )
+    restored = [item for item in resumed["attempt_ledger"] if item.get("attempt_id") == attempt_id]
+    assert len(restored) == 1
+    assert restored[0]["status"] == "failed"
+    assert restored[0]["provider_usage"] is None
+    assert restored[0]["spend"] == "unknown/possible"
+    assert restored[0]["settlement"]["possible_dollars"] == possible
+    assert resumed["new_spend"]["possible_dollars"] >= possible
+    assert coder.call_count > 1
+
+
+def test_schema_repair_allowance_is_enforced_and_not_counted_as_proposals(tmp_path):
+    source, history, frozen = _offline_common(tmp_path)
+    coder = _RejectingCoder(mode="all_malformed")
+    report = exp_axial_w1(
+        source,
+        coder,
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+    )
+    assert coder.repair_calls == 6
+    sent = [row for row in report["attempt_ledger"] if row.get("stage") == "schema_repair"]
+    assert len(sent) == 6
+    assert all(row.get("status") == "settled" for row in sent)
+    exhausted = [row for row in report["pair_outcomes"] if row["reason"] == "schema_repair_allowance_exhausted"]
+    assert exhausted
+    assert all(row["status"] == "failed" for row in exhausted)
+    assert all(row["reason"] != "parse_failed_after_schema_repair" for row in exhausted)
+    experiment = {row["stage"]: row for row in report["allowance_accounting"]["stages"]}
+    package = {row["stage"]: row for row in report["result"].metadata["allowance_accounting"]["stages"]}
+    assert experiment["schema_repair"]["consumed"] == 6
+    assert experiment["schema_repair"]["reserved"] == 6
+    assert package["schema_repair"]["consumed"] == 6
+    assert package["schema_repair"]["reserved"] == 6
+    assert package["axial_proposal"]["consumed"] == experiment["axial_proposal"]["consumed"]
+    assert package["axial_proposal"]["consumed"] <= package["axial_proposal"]["reserved"]
+    _assert_allowances_within_reserve(report)

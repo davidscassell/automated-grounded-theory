@@ -454,6 +454,7 @@ def _stage_max_output() -> dict[str, int]:
         },
     }
     payloads["statement_copy_retry"] = payloads["axial_proposal"]
+    payloads["schema_repair"] = payloads["axial_proposal"]
     return {name: estimate_tokens(json.dumps(body, ensure_ascii=False)) for name, body in payloads.items()}
 
 
@@ -510,17 +511,26 @@ def preflight_workload(
     """
     del token_prices, core_candidates
     calls = dict(workload_calls(same, lexical))
+    repair_calls = max(
+        0,
+        CODING_CALLS
+        - int(calls["axial_proposal"])
+        - int(calls["statement_copy_retry"])
+        - int(calls["axial_counterexample"]),
+    )
+    calls["schema_repair"] = repair_calls
     sent = {
         "axial_proposal": int(calls["axial_proposal"]),
         "statement_copy_retry": int(calls["statement_copy_retry"]),
         "axial_counterexample": int(calls["axial_counterexample"]),
+        "schema_repair": repair_calls,
         "axial_relation_review": int(calls["axial_relation_review"]),
         "axial_saturation_review": int(calls["axial_saturation_review"]),
     }
     per_call = max(0, int(per_call_input))
     input_tokens = {name: count * per_call for name, count in sent.items()}
     output_tokens = {name: count * int(STAGE_MAX_OUTPUT[name]) for name, count in sent.items()}
-    coding_names = ("axial_proposal", "statement_copy_retry", "axial_counterexample")
+    coding_names = ("axial_proposal", "statement_copy_retry", "axial_counterexample", "schema_repair")
     coding_calls = sum(sent[name] for name in coding_names)
     coding_input = sum(input_tokens[name] for name in coding_names)
     total_input = sum(input_tokens.values())
@@ -533,7 +543,8 @@ def preflight_workload(
     blocked = int(calls["axial_counterexample_required_but_blocked"])
     relation_shortfall = int(calls["axial_relation_review_shortfall"])
     dollar_ok = dollars <= HARD_CAP_USD
-    fits = bool(coding_ok and dollar_ok and blocked == 0 and relation_shortfall == 0)
+    kill_ok = dollars <= KILL_GUARD_USD
+    fits = bool(coding_ok and dollar_ok and kill_ok and blocked == 0 and relation_shortfall == 0)
     reasons = []
     if not coding_ok:
         reasons.append("coding_ceiling")
@@ -543,6 +554,8 @@ def preflight_workload(
         reasons.append("relation_review_shortfall")
     if not dollar_ok:
         reasons.append("dollar_hard_cap")
+    if not kill_ok:
+        reasons.append("kill_guard")
     return {
         "experiment": EXPERIMENT_ID,
         "same_respondent": int(same),
@@ -569,6 +582,7 @@ def preflight_workload(
         "coding_token_ceiling": CODING_TOKENS,
         "fits_coding_ceiling": coding_ok,
         "fits_dollar_cap": dollar_ok,
+        "fits_kill_guard": kill_ok,
         "counterexample_required_but_blocked": blocked,
         "relation_review_shortfall": relation_shortfall,
         "fits": fits,
@@ -987,13 +1001,23 @@ def _evidence_failure_reasons(row: Mapping[str, Any]) -> list[str]:
     return found
 
 
+def _case_identity_keys(case: Mapping[str, Any]) -> set[str]:
+    """Respondent, else document. Several fields can name the same case."""
+    keys = set()
+    for name in ("case_id", "respondent_id", "participant_id", "respondent", "participant", "doc_id", "document_id"):
+        value = str(case.get(name) or "").strip()
+        if value:
+            keys.add(value)
+    return keys
+
+
 def _supporting_case_counts(rows: Sequence[Mapping[str, Any]]) -> tuple[int | None, int | None]:
     """All supporting cases, and cases that newly support the relationship.
 
     A case is additional when it quotes both endpoints and is not the cited
-    case. A case that contains the cited passage is the cited case even when
-    that case also has other passages. Cases that carry only one endpoint
-    are not new support for the link.
+    case. Identity is the respondent when the case names one, otherwise the
+    document, matching case_id_of. A case that shares that identity is the
+    cited case even when its passages are different.
     """
     known = False
     supporting = 0
@@ -1004,14 +1028,20 @@ def _supporting_case_counts(rows: Sequence[Mapping[str, Any]]) -> tuple[int | No
             continue
         known = True
         cited = str(row.get("passage_id") or "")
+        cited_identity: set[str] = set()
+        for case in cases:
+            if not isinstance(case, Mapping):
+                continue
+            passage_ids = {str(item) for item in (case.get("passage_ids") or []) if str(item)}
+            if cited and cited in passage_ids:
+                cited_identity |= _case_identity_keys(case)
         for case in cases:
             if not isinstance(case, Mapping) or not case.get("case_id"):
                 continue
             supporting += 1
             if case.get("both_endpoints") is not True:
                 continue
-            passage_ids = {str(item) for item in (case.get("passage_ids") or []) if str(item)}
-            if cited and cited in passage_ids:
+            if cited_identity and (_case_identity_keys(case) & cited_identity):
                 continue
             additional += 1
     if not known:
@@ -1252,6 +1282,44 @@ def _worst_case_call_cost(stage: str, input_estimate: int, output_allowance: int
 
 def _output_allowance(stage: str) -> int:
     return int(STAGE_MAX_OUTPUT.get(stage) or STAGE_MAX_OUTPUT["axial_proposal"])
+
+
+def provider_error_code(exc: BaseException) -> int | None:
+    """HTTP status from a provider error, including its cause chain."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        for name in ("status_code", "code"):
+            value = getattr(current, name, None)
+            if isinstance(value, int) and not isinstance(value, bool) and 400 <= value <= 599:
+                return value
+        response = getattr(current, "response", None)
+        status = getattr(response, "status_code", None)
+        if isinstance(status, int) and not isinstance(status, bool) and 400 <= status <= 599:
+            return status
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def schema_repair_block(metadata: Mapping[str, Any]) -> str | None:
+    """The repair allowance is exhausted. None means a repair may be sent."""
+    spec = _experiment_spec(metadata)
+    if spec is None:
+        return None
+    allowances = spec.get("allowances") if isinstance(spec.get("allowances"), Mapping) else {}
+    if allowances.get("schema_repair") is None:
+        return None
+    allowance = int(allowances["schema_repair"])
+    sent = sum(
+        1
+        for row in _ledger_rows(metadata)
+        if str(row.get("stage") or "") == "schema_repair"
+        and str(row.get("status") or "") in DISPATCHED_ATTEMPT | {"reserved"}
+    )
+    if sent >= allowance:
+        return "schema_repair_allowance_exhausted"
+    return None
 
 
 def _experiment_spec(metadata: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -1812,6 +1880,11 @@ def pair_outcomes(
         if kind == "schema_repair":
             touched = entry_pairs or open_pairs
             entry_status = str(entry.get("status") or "")
+            repair_reason = str(entry.get("reason") or "")
+            if repair_reason == "schema_repair_allowance_exhausted":
+                for key in touched:
+                    put(key, "failed", "schema_repair_allowance_exhausted")
+                continue
             if entry_status in {"validated", "settled"} or (
                 entry_status not in {"not_sent", "omitted", "refused", "parse_failed", "schema_unparsed", "error"}
                 and entry.get("parsed")
@@ -1831,13 +1904,16 @@ def pair_outcomes(
         response = entry.get("response") if isinstance(entry.get("response"), Mapping) else {}
         parsed = entry.get("parsed") if isinstance(entry.get("parsed"), Mapping) else {}
         for key in entry_pairs:
-            if entry_status in {"not_sent", "omitted", "refused", "deferred"} and reason in budget_reasons:
+            if reason == "schema_repair_allowance_exhausted" or reason.startswith("provider_error_"):
+                put(key, "failed", reason)
+            elif entry_status in {"not_sent", "omitted", "refused", "deferred"} and reason in budget_reasons:
                 put(key, "budget_blocked", reason or "budget_blocked")
             elif entry_status == "reused":
                 put(key, "successfully_examined", "reused")
             elif entry_status in {"schema_unparsed", "error", "parse_failed"}:
-                why = "parse_failed_after_schema_repair" if key in repair_validated else "parse_failed"
-                put(key, "failed", why)
+                if not str(reasons.get(key) or "").startswith("provider_error_"):
+                    why = "parse_failed_after_schema_repair" if key in repair_validated else "parse_failed"
+                    put(key, "failed", why)
             elif response.get("nothing_to_propose") is True or parsed.get("nothing_to_propose") is True:
                 put(key, "empty_response", "nothing_to_propose")
             elif entry_status not in {"omitted", "deferred", "refused", "not_sent"}:
@@ -1862,9 +1938,12 @@ def pair_outcomes(
                 put(key, "budget_blocked", stop_reason or "budget_blocked")
     for key in order:
         if key not in status:
-            put(key, "budget_blocked", stop_reason if stop_reason in budget_reasons else "call_allowance")
+            if str(stop_reason).startswith("provider_error"):
+                put(key, "budget_blocked", stop_reason)
+            else:
+                put(key, "budget_blocked", stop_reason if stop_reason in budget_reasons else "call_allowance")
     for key in order:
-        if status.get(key) == "failed" and key in repair_validated:
+        if status.get(key) == "failed" and key in repair_validated and reasons.get(key) == "parse_failed":
             reasons[key] = "parse_failed_after_schema_repair"
     rows = []
     for key in order:
@@ -2303,7 +2382,11 @@ def exp_axial_w1(
         if str(row.get("status") or "") == "budget_blocked" and str(row.get("stage") or "") != "axial_proposal"
     ]
     report.update({
-        "status": "interrupted" if result.interrupted else "completed",
+        "status": (
+            "interrupted" if result.interrupted
+            else "incomplete" if str(metadata.get("axial_stop") or "").startswith("provider_error")
+            else "completed"
+        ),
         "round": chosen,
         "allowances": allowances,
         "reuse_ledger": list(metadata.get("exp_axial_w1_reuse_ledger") or []),
@@ -2355,6 +2438,8 @@ def exp_axial_w1(
         metrics["unattributed"] = class_spend["unattributed"]
     report["metrics"] = metrics
     report["allowance_accounting"] = experiment_allowance_report(metadata, list(result.prompt_log or []))
+    if str(metadata.get("axial_stop") or "").startswith("provider_error"):
+        report["reason"] = str(metadata.get("axial_stop") or "")
     if measured["dollars"] is not None:
         report["new_spend"]["dollars"] = measured["dollars"]
         report["new_spend"]["input_tokens"] = measured["input_tokens"]

@@ -3288,14 +3288,16 @@ def build_allowance_accounting(metadata: Mapping[str, Any], usage: Mapping[str, 
             }[source]
         released[source] = released.get(source, 0) + calls
         release_reasons.setdefault(source, []).append(str(item.get("reason") or item.get("note") or "transferred"))
-    stage_names = (
+    stage_names = [
         "axial_proposal",
         "statement_copy_retry",
         "axial_counterexample",
         "axial_relation_review",
         "axial_saturation_review",
         "axial_core_review",
-    )
+    ]
+    if int(consumed.get("schema_repair") or 0) or (has_reservation and reserved_source.get("schema_repair") is not None):
+        stage_names.append("schema_repair")
     unknown_reserve = (
         "No reservation record for this stage. reserved is unknown, not zero. "
         "Consumption against an unknown reserve is not overspending."
@@ -4794,6 +4796,25 @@ async def _structured_call(
                 "role": str(getattr(message, "type", "")),
                 "content": str(getattr(message, "content", "")),
             })
+    if str(metadata.get("axial_stop") or "").startswith("provider_error"):
+        return {
+            "refused": True,
+            "unparsed": False,
+            "repair_pending": False,
+            "reason": str(metadata.get("axial_stop") or ""),
+            "parsed": {},
+            "usage": {},
+            "sent": list(messages),
+            "audits": [{
+                "kind": kind,
+                "status": "not_sent",
+                "reason": str(metadata.get("axial_stop") or ""),
+                "messages": list(messages),
+                "parsed": {},
+                "usage": {},
+                "estimated_input_tokens": guard_estimate,
+            }],
+        }
     held = reserve_attempt(
         metadata,
         ledger_stage,
@@ -4858,6 +4879,43 @@ async def _structured_call(
             "usage": {},
             "sent": list(messages),
             "audits": audits,
+        }
+    except Exception as exc:
+        from automated_grounded_theory.exp_axial_w1 import provider_error_code
+
+        code = provider_error_code(exc)
+        if code not in {429, 500}:
+            raise
+        reason = f"provider_error_{code}"
+        if tracked:
+            settle_attempt(metadata, attempt_id, known=False, failed=True)
+            row = next(
+                (item for item in (metadata.get("exp_attempt_ledger") or []) if str(item.get("attempt_id") or "") == attempt_id),
+                None,
+            )
+            if isinstance(row, dict):
+                row["reason"] = reason
+                row["spend"] = "unknown/possible"
+        metadata["axial_stop"] = reason
+        metadata["status"] = "incomplete"
+        metadata["complete"] = False
+        return {
+            "refused": True,
+            "unparsed": False,
+            "repair_pending": False,
+            "reason": reason,
+            "parsed": {},
+            "usage": {},
+            "sent": list(messages),
+            "audits": [{
+                "kind": kind,
+                "status": "error",
+                "reason": reason,
+                "messages": list(messages),
+                "parsed": {},
+                "usage": {},
+                "estimated_input_tokens": guard_estimate,
+            }],
         }
     _sync_allowance(metadata, runtime)
     _account_responses(metadata, audits)
@@ -5177,6 +5235,28 @@ async def _repair_visit(
     if local is not None:
         _stamp_repair_stage(local.get("audits"), repairs_kind)
         return local
+    from automated_grounded_theory.exp_axial_w1 import schema_repair_block
+
+    blocked = schema_repair_block(metadata)
+    if blocked:
+        return {
+            "refused": True,
+            "unparsed": False,
+            "repair_pending": False,
+            "reason": blocked,
+            "parsed": {},
+            "usage": {},
+            "sent": list(messages),
+            "audits": [{
+                "kind": "schema_repair",
+                "status": "not_sent",
+                "reason": blocked,
+                "messages": list(messages),
+                "parsed": {},
+                "usage": {},
+                "estimated_input_tokens": 0,
+            }],
+        }
     result = await _structured_call(
         runtime,
         schema,
@@ -5198,7 +5278,8 @@ async def _repair_visit(
         original_raw=original_raw,
     )
     if result.get("refused"):
-        metadata["axial_stop"] = "schema_unparsed"
+        if result.get("reason") != "schema_repair_allowance_exhausted":
+            metadata["axial_stop"] = "schema_unparsed"
         return _kept_parse_failure(result, messages=fitted, original_raw=original_raw)
     return result
 
@@ -6283,6 +6364,8 @@ def _proposals_continue(metadata: Mapping[str, Any], pending: Sequence[Any], use
     """
     if _hold_is(metadata, "axial_proposal"):
         return True
+    if str(metadata.get("axial_stop") or "").startswith("provider_error"):
+        return False
     if str(metadata.get("axial_stop") or "") in {"timeout", "schema_unparsed"}:
         return False
     return bool(pending) and _proposal_slot_open(metadata, used)
@@ -6644,6 +6727,8 @@ def _propose_node(runtime: AxialRuntime):
                         "unexamined_pairs": list(state.get("unexamined_pairs") or []),
                         "metadata": metadata,
                     }
+            if result.get("reason") == "schema_repair_allowance_exhausted":
+                continue
             if result["refused"] or result["unparsed"]:
                 if not result["audits"]:
                     logs.append(
@@ -8144,7 +8229,7 @@ _REPAIR_STAGES = {
 }
 
 
-def _usage_stage_name(row: Mapping[str, Any]) -> str:
+def _usage_stage_name(row: Mapping[str, Any], *, schema_repairs_are_own_stage: bool = False) -> str:
     """One leaf stage. A coding subtotal is not a leaf and is not counted twice.
 
     A schema repair is counted on the stage whose output it repairs. It is not
@@ -8155,6 +8240,8 @@ def _usage_stage_name(row: Mapping[str, Any]) -> str:
     if row.get("statement_copy_retry") is True or kind == "statement_copy_retry":
         return "statement_copy_retry"
     if kind == "schema_repair":
+        if schema_repairs_are_own_stage:
+            return "schema_repair"
         repaired = str(row.get("repairs_kind") or "")
         if repaired in _REPAIR_STAGES:
             return _REPAIR_STAGES[repaired]
@@ -8226,7 +8313,8 @@ def _call_usage_report(
             completeness = "partial"
         else:
             completeness = "unknown"
-        stage = _usage_stage_name(row)
+        experiment = (procedure or {}).get("exp_axial_w1") if isinstance((procedure or {}).get("exp_axial_w1"), Mapping) else None
+        stage = _usage_stage_name(row, schema_repairs_are_own_stage=bool(experiment and experiment.get("enabled")))
         recorded = {
             "kind": row.get("kind"),
             "stage": stage,
@@ -12181,6 +12269,8 @@ def _axial_budget_resume_entry(state: Mapping[str, Any]) -> str | None:
         return "score_candidates"
     if kind == "axial_relation_review" and allowance:
         return "propose_relations"
+    if str(meta.get("axial_stop") or "").startswith("provider_error"):
+        return "propose_relations"
     if allowance and str(meta.get("stage") or "") == "axial" and kind != "axial_relation_review":
         return "saturation_indicators"
     return None
@@ -12288,6 +12378,8 @@ async def _invoke(builder, saver, initial: AxialState | None, *, thread_id: str,
                     progress["provisional"] = True
                     merged["decision_chunk_state"] = progress
                 merged.pop("decision_stop", None)
+                if str(merged.get("axial_stop") or "").startswith("provider_error"):
+                    merged.pop("axial_stop", None)
                 merged["core_selection_withheld"] = False
                 await graph.aupdate_state(config, {"metadata": merged}, as_node=finished_entry)
                 await graph.ainvoke(None, config, durability=durability)
@@ -12643,6 +12735,9 @@ class AxialDecisionReviewer:
             metadata["decision_stop"] = stop
             audit.update(status="omitted", reason=stop, needs_review=True, flagged=True)
             return None, audit
+        if str(metadata.get("axial_stop") or "").startswith("provider_error"):
+            audit.update(status="not_sent", reason=str(metadata.get("axial_stop") or ""), needs_review=True, flagged=True)
+            return None, audit
         from automated_grounded_theory.exp_axial_w1 import _output_allowance, payload_fingerprint, reserve_attempt, settle_attempt
 
         guard_stage = str(checkpoint or "decision_review")
@@ -12711,8 +12806,25 @@ class AxialDecisionReviewer:
             audit.update(status="omitted", reason=exc.reason, needs_review=True, flagged=True)
             return None, audit
         except Exception as exc:
+            from automated_grounded_theory.exp_axial_w1 import provider_error_code
+
+            code = provider_error_code(exc)
             if tracked:
                 settle_attempt(metadata, attempt_id, known=False, failed=True)
+            if code in {429, 500}:
+                reason = f"provider_error_{code}"
+                row = next(
+                    (item for item in (metadata.get("exp_attempt_ledger") or []) if str(item.get("attempt_id") or "") == attempt_id),
+                    None,
+                )
+                if isinstance(row, dict):
+                    row["reason"] = reason
+                    row["spend"] = "unknown/possible"
+                metadata["axial_stop"] = reason
+                metadata["status"] = "incomplete"
+                metadata["complete"] = False
+                audit.update(status="error", reason=reason, needs_review=True, flagged=True)
+                return None, audit
             metadata["decision_stop"] = "review_error"
             audit.update(status="error", error=f"{type(exc).__name__}: {exc}")
             return None, audit

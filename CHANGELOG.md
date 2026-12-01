@@ -3,9 +3,10 @@
 ## 0.9.45
 
 - `exp-axial-w1` forces `max_retries` to 0 on the OpenAI/xAI transport client inside the chat model, reads that value back from the transport, and refuses to run when it is not 0. The client timeout is set to 300 seconds. The model fingerprint includes both. `provider_max_attempts` remains 1.
-- Quote-copy retries spend the retry allowance, not proposal slots. A pair that was never sent is `budget_blocked` with the real reason, not `parse_failed`. Schema repairs have their own allowance.
+- Quote-copy retries spend the retry allowance, not proposal slots. A pair that was never sent is `budget_blocked` with the real reason, not `parse_failed`. Schema repairs have their own allowance, and that allowance is enforced. An exhausted repair is not sent. The pair is `failed` / `schema_repair_allowance_exhausted`. For this experiment the package allowance report keeps repairs in the `schema_repair` bucket. The 8+4 preflight includes those 6 repairs: 49 calls, 294,000 input tokens, 46,483 output tokens, and $0.483707, under the $0.55 kill guard. A workload over that guard is flagged `kill_guard`.
+- An HTTP 500 or 429 settles the reserved attempt as `failed` with spend `unknown/possible` (provider usage null, reservation kept as possible spend), persists the ledger, and returns an `incomplete` report with reason `provider_error_<code>`. The run does not add a retry. A resume restores that attempt and its possible spend.
 - Per-class tokens and dollars come from settled ledger attempts, including output. Attempts with no single class are `unattributed`, and the buckets add up to the overall total.
-- `additional_supporting_cases` excludes the cited case, including when that case has other passages.
+- `additional_supporting_cases` excludes the cited case. Identity is the respondent, otherwise the document, including when the other passages differ.
 - The eligibility-rules fingerprint includes `policy_version`, so a frozen fingerprint from an earlier package version has to be regenerated.
 - A grounded assertion is an anchored, validated quote that meets the evidence-tier rules. The reviewer's decision and `downstream_eligible` are not that count. Accepted, rejected, downstream-eligible, and supporting-case counts are reported separately, overall and by class. `downstream_eligible` is unchanged.
 - Overall input tokens and dollars are the attempt ledger across every stage. A missing provider usage leaves those figures null.
