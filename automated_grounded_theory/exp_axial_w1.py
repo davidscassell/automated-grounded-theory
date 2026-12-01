@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import random
 import subprocess
 import time
@@ -28,6 +29,8 @@ from automated_grounded_theory.backends import chat_model_settings, describe_mod
 from automated_grounded_theory.batching import estimate_tokens
 from automated_grounded_theory.evaluation_plan import INPUT_USD_PER_MILLION, OUTPUT_USD_PER_MILLION
 from automated_grounded_theory.records import POLICY_VERSION
+
+logger = logging.getLogger(__name__)
 from automated_grounded_theory.relationship_tiers import PATTERN_MIN_CASES, classify_pair_evidence
 
 EXPERIMENT_ID = "exp-axial-w1"
@@ -304,23 +307,39 @@ def build_experiment_model(
     return model
 
 
-def apply_experiment_sampling(model: Any, *, seed: int = DEFAULT_SEED) -> None:
+def apply_experiment_sampling(model: Any, *, seed: int = DEFAULT_SEED) -> dict[str, Any]:
     """Set the temperature and seed the experiment sends, before the fingerprint.
 
     The run sets temperature 0 and the draw seed on the model. Hashing the
     model before that records neither, so a second call with the same object
-    no longer matches the fingerprint from the first call.
+    no longer matches the fingerprint from the first call. A caller temperature
+    other than 0 is replaced and returned as ``temperature_override``.
     """
-    if model is None or isinstance(model, str):
-        return
-    for name, value in (("temperature", EXPERIMENT_TEMPERATURE), ("seed", int(seed))):
-        try:
-            setattr(model, name, value)
-        except Exception:
+    override = None
+    if model is not None and not isinstance(model, str):
+        from automated_grounded_theory.backends import _MISSING, _declared_setting
+
+        previous = _declared_setting(model, "temperature")
+        if previous is not _MISSING and previous is not None and not isinstance(previous, bool):
             try:
-                object.__setattr__(model, name, value)
+                if float(previous) != float(EXPERIMENT_TEMPERATURE):
+                    override = {"from": previous, "to": EXPERIMENT_TEMPERATURE}
+                    logger.warning(
+                        "exp-axial-w1 set temperature to %s. The caller had set %s.",
+                        EXPERIMENT_TEMPERATURE,
+                        previous,
+                    )
+            except (TypeError, ValueError):
+                override = {"from": previous, "to": EXPERIMENT_TEMPERATURE}
+        for name, value in (("temperature", EXPERIMENT_TEMPERATURE), ("seed", int(seed))):
+            try:
+                setattr(model, name, value)
             except Exception:
-                pass
+                try:
+                    object.__setattr__(model, name, value)
+                except Exception:
+                    pass
+    return {"temperature": EXPERIMENT_TEMPERATURE, "seed": int(seed), "temperature_override": override}
 
 
 def experiment_model_config(model: Any, *, timeout: float | None, seed: int = DEFAULT_SEED) -> dict[str, Any]:
@@ -2306,7 +2325,9 @@ def spend_from_ledger(metadata: Mapping[str, Any]) -> dict[str, Any]:
         "note": (
             "calls counts dispatched attempts. A reservation is not expenditure. "
             "An estimate is not usage. A timeout is possible spend and leaves dollars null. "
-            "A resumed result is not a new attempt."
+            "A resumed result is not a new attempt. "
+            "possible_dollars is total exposure, including settled spend. "
+            "metrics.overall.unknown_possible_dollars is only the unknown part."
         ),
     }
 
@@ -2333,6 +2354,7 @@ def exp_axial_w1(
     if bool(axial_kwargs.get("one_document_one_respondent", False)):
         raise AxialError("exp-axial-w1 keeps one_document_one_respondent off.")
     sdk_max_retries = force_sdk_max_retries(model, timeout=EXPERIMENT_REQUEST_TIMEOUT)
+    sampling = apply_experiment_sampling(model, seed=int(seed))
     axial_kwargs["axial_request_timeout"] = EXPERIMENT_REQUEST_TIMEOUT
     run_timeout = configured_timeout(model, EXPERIMENT_REQUEST_TIMEOUT)
     current = startup_fingerprint(source, model, commit=commit, timeout=run_timeout, seed=int(seed))
@@ -2389,6 +2411,7 @@ def exp_axial_w1(
         "core": _core_record(),
         "sdk_max_retries": sdk_max_retries,
         "timeout": run_timeout,
+        "temperature_override": sampling["temperature_override"],
     }
     del baseline_core
     if draw["status"] != "selected":
@@ -2577,16 +2600,17 @@ def exp_axial_w1(
             metrics["by_class"][name]["output_tokens"] = class_spend[name]["output_tokens"]
             metrics["by_class"][name]["dollars"] = class_spend[name]["dollars"]
             metrics["by_class"][name]["settled_spend"] = dict(class_spend[name]["settled"])
-            metrics["by_class"][name]["possible_dollars"] = class_spend[name]["possible_dollars"]
+            metrics["by_class"][name]["unknown_possible_dollars"] = class_spend[name]["possible_dollars"]
         unattributed = dict(class_spend["unattributed"])
         unattributed["settled_spend"] = dict(unattributed["settled"])
+        unattributed["unknown_possible_dollars"] = unattributed["possible_dollars"]
         metrics["unattributed"] = unattributed
         metrics["overall"]["settled_spend"] = {
             "input_tokens": sum(class_spend[name]["settled"]["input_tokens"] for name in class_spend),
             "output_tokens": sum(class_spend[name]["settled"]["output_tokens"] for name in class_spend),
             "dollars": round(sum(class_spend[name]["settled"]["dollars"] for name in class_spend), 6),
         }
-        metrics["overall"]["possible_dollars"] = round(
+        metrics["overall"]["unknown_possible_dollars"] = round(
             sum(class_spend[name]["possible_dollars"] for name in class_spend),
             6,
         )
@@ -2598,14 +2622,25 @@ def exp_axial_w1(
     history = [item for item in (metadata.get("provider_error_history") or []) if isinstance(item, dict)]
     if result.interrupted:
         final_status = "interrupted"
-    elif axial_stop.startswith("provider_error") or relation_incomplete or unreviewed:
+    elif axial_stop.startswith("provider_error") or axial_stop in {"kill_guard", "hard_cap"} or relation_incomplete or unreviewed:
         final_status = "incomplete"
     else:
         final_status = "completed"
+    guard_reason = next(
+        (
+            str(row.get("reason") or "")
+            for row in reversed(ledger)
+            if str(row.get("status") or "") == "budget_blocked" and str(row.get("reason") or "") in {"kill_guard", "hard_cap"}
+        ),
+        "",
+    )
+    # A guard stop is incomplete. A later human saturation decision can close the round.
+    if final_status == "completed" and guard_reason and not isinstance(metadata.get("researcher_saturation"), Mapping):
+        final_status = "incomplete"
     if final_status == "completed":
         final_stop = "" if str(metadata.get("stop") or "").startswith("provider_error") else str(metadata.get("stop") or "")
     else:
-        final_stop = axial_stop or relation_incomplete or str(metadata.get("stop") or "")
+        final_stop = axial_stop or relation_incomplete or guard_reason or str(metadata.get("stop") or "")
     report["status"] = final_status
     report["stop"] = final_stop
     report["provider_error_history"] = history

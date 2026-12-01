@@ -6413,6 +6413,8 @@ def _route_proposals(state: AxialState) -> str:
 
 def _route_counterexamples(state: AxialState) -> str:
     metadata = state.get("metadata") or {}
+    if str(metadata.get("axial_stop") or "").startswith("provider_error"):
+        return "commit_relations"
     progress = metadata.get("counterexample_progress")
     if (isinstance(progress, Mapping) and progress.get("open")) or _hold_is(metadata, "axial_counterexample"):
         return "counterexample_worker"
@@ -7836,7 +7838,7 @@ def _counterexample_node(runtime: AxialRuntime):
                             },
                         )
                     )
-                if result["refused"]:
+                if result["refused"] and not str(result.get("reason") or "").startswith("provider_error"):
                     pending = []
                 break
             used += 1
@@ -7892,6 +7894,8 @@ def _counterexample_node(runtime: AxialRuntime):
                         warnings.append(SYNTHETIC_LIMITATION)
             break
         stop_now = str(metadata.get("axial_stop") or "")
+        if stop_now.startswith("provider_error"):
+            return _counterexample_partial()
         if pending and made < allowance and stop_now not in {
             "timeout",
             "schema_unparsed",
@@ -12336,6 +12340,8 @@ def _axial_budget_resume_entry(state: Mapping[str, Any]) -> str | None:
         return "relation_checkpoint"
     if str(meta.get("axial_stop") or "").startswith("provider_error") and stage == "axial_relation_review":
         return "relation_checkpoint"
+    if str(meta.get("axial_stop") or "").startswith("provider_error") and stage == "axial_counterexample":
+        return "relation_checkpoint"
     if str(meta.get("axial_stop") or "").startswith("provider_error"):
         return "propose_relations"
     if allowance and str(meta.get("stage") or "") == "axial" and kind != "axial_relation_review":
@@ -12461,6 +12467,8 @@ async def _invoke(builder, saver, initial: AxialState | None, *, thread_id: str,
                         ]
                         merged["decision_chunk_state"] = progress
                     merged.pop("relation_review_incomplete", None)
+                elif provider_resume and stage == "axial_counterexample":
+                    pass
                 elif provider_resume:
                     progress = merged.get("decision_chunk_state")
                     if isinstance(progress, Mapping) and progress.get("kind") == "axial_relation_review" and not progress.get("reviewed_ids"):

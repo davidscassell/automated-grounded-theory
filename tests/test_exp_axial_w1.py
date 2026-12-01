@@ -111,6 +111,7 @@ class _RejectingCoder(FakeAxialCoder):
     repair_calls: int = 0
     counter_calls: int = 0
     relation_errors: int = 0
+    counter_errors: int = 0
 
     def proposals(self, body):
         self.proposal_calls += 1
@@ -119,7 +120,7 @@ class _RejectingCoder(FakeAxialCoder):
         passage = passages[0] if passages else {"passage_id": "ps00", "text": "Marker sits alone here"}
         text = str(passage.get("text") or "")
         quote = text[:22] if len(text) >= 8 else "Marker sits alone here"
-        if self.mode == "accept" and not body.get("statement_copy_retry") and self.proposal_calls == 1:
+        if (self.mode == "accept" or str(self.mode).startswith("counter_")) and not body.get("statement_copy_retry") and self.proposal_calls == 1:
             return AxialProposalBatch(relationships=[
                 AxialRelationshipDraft(
                     from_id=str(pair.get("from_id") or ""),
@@ -144,7 +145,7 @@ class _RejectingCoder(FakeAxialCoder):
     def relation_review(self, body):
         from automated_grounded_theory.axial import AxialRelationDecision, AxialRelationDecisions
 
-        disposition = "accepted" if self.mode == "accept" else "rejected"
+        disposition = "accepted" if self.mode == "accept" or str(self.mode).startswith("counter_") else "rejected"
         rationale = (
             "The cited quote is enough to keep the row in play."
             if disposition == "accepted"
@@ -163,6 +164,7 @@ class _RejectingCoder(FakeAxialCoder):
         if self.mode in {
             "provider_500", "provider_429", "provider_502", "provider_503", "provider_400",
             "provider_timeout", "provider_connection", "provider_at_5", "relation_error",
+            "counter_500", "counter_503", "counter_connection",
         }:
             from langchain_core.runnables import RunnableLambda
 
@@ -180,6 +182,14 @@ class _RejectingCoder(FakeAxialCoder):
                 elif parent.mode == "provider_at_5" and parent.call_count == 5:
                     error = RuntimeError("HTTP 500")
                     error.status_code = 500
+                elif parent.mode in {"counter_500", "counter_503", "counter_connection"} and name == "AxialCounterexampleBatch" and parent.counter_errors == 0:
+                    parent.counter_errors += 1
+                    if parent.mode == "counter_connection":
+                        error = ConnectionError("connection reset")
+                    else:
+                        code = int(parent.mode.rsplit("_", 1)[-1])
+                        error = RuntimeError(f"HTTP {code}")
+                        error.status_code = code
                 elif parent.mode == "relation_error" and name == "AxialRelationDecisions" and parent.relation_errors == 0:
                     parent.relation_errors += 1
                     error = RuntimeError("review blew up")
@@ -1556,16 +1566,20 @@ def test_mid_run_provider_error_resumes_and_the_kill_guard_counts_possible_spend
     unattributed = resumed["metrics"]["unattributed"]
     assert resumed["metrics"]["overall"]["dollars"] is None
     for bucket in (same, lexical, unattributed):
-        if bucket.get("possible_dollars"):
+        if bucket.get("unknown_possible_dollars"):
             assert bucket["dollars"] is None
             assert bucket["input_tokens"] is None
         elif bucket.get("settled_spend"):
             assert bucket["dollars"] == bucket["settled_spend"]["dollars"]
     settled_dollars = sum(bucket["settled_spend"]["dollars"] for bucket in (same, lexical, unattributed))
-    possible_dollars = sum(bucket["possible_dollars"] for bucket in (same, lexical, unattributed))
+    unknown_possible = sum(bucket["unknown_possible_dollars"] for bucket in (same, lexical, unattributed))
     assert settled_dollars == pytest.approx(resumed["metrics"]["overall"]["settled_spend"]["dollars"])
-    assert possible_dollars == pytest.approx(resumed["metrics"]["overall"]["possible_dollars"])
-    assert possible_dollars + 1e-9 >= possible
+    assert unknown_possible == pytest.approx(resumed["metrics"]["overall"]["unknown_possible_dollars"])
+    assert unknown_possible + 1e-9 >= possible
+    assert resumed["new_spend"]["possible_dollars"] + 1e-9 >= settled_dollars + unknown_possible
+    failed_pairs = [row for row in resumed["pair_outcomes"] if row["reason"] == "provider_error_500"]
+    assert len(failed_pairs) == 1
+    assert failed_pairs[0]["status"] == "failed"
 
 
 def test_relation_review_error_is_resumed_and_not_reported_complete(tmp_path):
@@ -1667,3 +1681,186 @@ def test_sampling_fingerprint_is_stable_for_the_same_model_object():
     assert config["seed"] == 4401
     assert first.temperature == 0.0
     assert first.seed == 4401
+
+
+@pytest.mark.parametrize("mode,reason", [
+    ("counter_500", "provider_error_500"),
+    ("counter_503", "provider_error_503"),
+    ("counter_connection", "provider_error_connectionerror"),
+])
+def test_counterexample_error_resume_keeps_reviews_and_the_allowance(tmp_path, mode, reason):
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    source, history, frozen = _offline_common(tmp_path)
+    coder = _RejectingCoder(mode=mode)
+    saver = InMemorySaver()
+    common = dict(
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+        checkpointer=saver,
+        thread_id=f"counter-{mode}",
+    )
+    stopped = exp_axial_w1(source, coder, **common)
+    assert stopped["status"] == "incomplete"
+    assert stopped["reason"] == reason
+    reviews = [row for row in stopped["attempt_ledger"] if row.get("stage") == "axial_relation_review"]
+    assert reviews
+    verdicts = {
+        str(row.get("relationship_id") or ""): row.get("reviewer_disposition")
+        for row in stopped["result"].relationships
+        if not row.get("synthetic") and row.get("relationship_id")
+    }
+    assert verdicts
+    assert all(verdicts.values())
+    resumed = exp_axial_w1(source, coder, resuming=True, **common)
+    assert resumed["status"] == "completed"
+    assert resumed["stop"] == ""
+    assert any(item.get("reason") == reason for item in resumed["provider_error_history"])
+    again = [row for row in resumed["attempt_ledger"] if row.get("stage") == "axial_relation_review"]
+    assert [row["attempt_id"] for row in again] == [row["attempt_id"] for row in reviews]
+    resumed_verdicts = {
+        str(row.get("relationship_id") or ""): row.get("reviewer_disposition")
+        for row in resumed["result"].relationships
+        if not row.get("synthetic") and row.get("relationship_id")
+    }
+    assert resumed_verdicts == verdicts
+    counters = [row for row in resumed["attempt_ledger"] if row.get("stage") == "axial_counterexample"]
+    reserved = int(resumed["allowances"]["axial_counterexample"])
+    assert counters
+    assert len(counters) <= reserved
+    assert any(row["status"] == "failed" for row in counters)
+    _assert_allowances_within_reserve(resumed)
+
+
+def test_a_preset_temperature_is_recorded_when_it_is_replaced(tmp_path):
+    source, history, frozen = _offline_common(tmp_path)
+    coder = _RejectingCoder()
+    object.__setattr__(coder, "temperature", 0.7)
+    report = exp_axial_w1(
+        source,
+        coder,
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+    )
+    assert report["temperature_override"] == {"from": 0.7, "to": 0.0}
+    assert coder.temperature == 0.0
+
+
+def test_real_chatxai_schema_errors_are_repaired_and_ledgered():
+    import asyncio
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from langchain_xai import ChatXAI
+
+    from automated_grounded_theory.axial import AxialProposalBatch, AxialRuntime, _messages, _repair_visit, _structured_call
+    from automated_grounded_theory.exp_axial_w1 import FROZEN_TOKEN_PRICES, force_sdk_max_retries
+
+    cases = {
+        "invalid_json": ("not json at all", "stop"),
+        "blank_statement": (
+            '{"relationships":[{"statement":" ","from_id":"a","to_id":"b","paradigm_role":"context"}],"nothing_to_propose":false}',
+            "stop",
+        ),
+        "length_cutoff": ('{"relationships":', "length"),
+    }
+
+    def _completion(content: str, finish: str) -> bytes:
+        payload = {
+            "id": "chatcmpl-offline",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "grok-4.20-0309-non-reasoning",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": finish,
+            }],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28},
+        }
+        return json.dumps(payload).encode("utf-8")
+
+    valid = _completion('{"relationships":[],"nothing_to_propose":true}', "stop")
+
+    async def _one(kind: str, content: str, finish: str) -> None:
+        hits = {"n": 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length).decode("utf-8", "replace")
+                hits["n"] += 1
+                body = valid if "REPAIR THIS OUTPUT" in raw or hits["n"] > 1 else _completion(content, finish)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt, *args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            model = ChatXAI(
+                model="grok-4.20-0309-non-reasoning",
+                api_key="dummy",
+                base_url=f"http://{host}:{port}/v1",
+                timeout=10,
+            )
+            force_sdk_max_retries(model, timeout=10)
+            runtime = AxialRuntime(coder=model, request_timeout=10, provider_max_attempts=1)
+            metadata = {
+                "procedure": {"exp_axial_w1": {
+                    "enabled": True,
+                    "allowances": {"schema_repair": 6, "axial_proposal": 4},
+                    "token_prices": dict(FROZEN_TOKEN_PRICES),
+                }},
+            }
+            messages = _messages("axial_proposal", {
+                "pairs": [{"from_id": "a", "to_id": "b"}],
+                "categories": [],
+                "passages": [{"passage_id": "p", "text": "Marker sits alone here"}],
+            })
+            result = await _structured_call(
+                runtime,
+                AxialProposalBatch,
+                messages,
+                kind="axial_proposal",
+                metadata=metadata,
+                stage="coding",
+                attempt_repair=False,
+            )
+            assert result["repair_pending"] is True, kind
+            repaired = await _repair_visit(
+                runtime,
+                metadata,
+                AxialProposalBatch,
+                result["sent"],
+                stage="coding",
+                original_raw=str((result.get("parsed") or {}).get("raw_response") or content),
+                repairs_kind="axial_proposal",
+            )
+            assert repaired["refused"] is False, kind
+            ledger = metadata["exp_attempt_ledger"]
+            dispatched = [row for row in ledger if row.get("status") in {"settled", "failed", "unknown", "timeout"}]
+            assert hits["n"] == len(dispatched), kind
+            assert any(row.get("stage") == "schema_repair" for row in dispatched)
+            assert hits["n"] >= 2
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+    for name, (content, finish) in cases.items():
+        asyncio.run(_one(name, content, finish))
