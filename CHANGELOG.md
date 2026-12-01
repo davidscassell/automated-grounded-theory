@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.45
+
+- `exp-axial-w1` forces the chat model's `max_retries` to 0 before startup and refuses to run when that does not hold. The model fingerprint includes `sdk_max_retries` and the request timeout. `provider_max_attempts` remains 1.
+- A grounded assertion is an anchored, validated quote that meets the evidence-tier rules. The reviewer's decision and `downstream_eligible` are not that count. Accepted, rejected, downstream-eligible, and supporting-case counts are reported separately, overall and by class. `downstream_eligible` is unchanged.
+- Overall input tokens and dollars are the attempt ledger across every stage. A missing provider usage leaves those figures null.
+- `scripts/exp_axial_w1_manifest.py` hashes the configured model (`grok-4.20-0309-non-reasoning` by default), `sdk_max_retries` 0, and the timeout, using the same model-config object as the run.
+- Every pair outcome has a reason. A failure after a successful schema repair is `parse_failed_after_schema_repair`. An empty proposal is `nothing_to_propose`.
+- A reservation is the stage ceiling. Settled usage above that ceiling is `reservation_overshoot`.
+- `additional_supporting_cases` counts cases that quote both endpoints and are not only the cited proposal passage. Eligibility failures use specific reasons (`tier_below_min_cases`, `disputed`, `not_accepted`, `no_anchored_quote`) and do not use `ineligible`.
+- `policy_version` is `0.9.45`.
+
 ## 0.9.44
 
 - Opt-in experiment `exp-axial-w1` draws only from the raised axial categories. A list codebook is read as codes. The executed round is a direct seeded draw of the scope that fits. Lexical pairs must pass `lexical_cross_case_v1` and be unexamined, or the run stops. Retries are a shared pool of 6. Relation review is one call per row and is outside the 36-call coding ceiling. A counterexample that does not fit that ceiling is `required_but_blocked`. The 8+4 total of 43 calls and 258,000 input tokens includes review and is larger than the coding-only ceiling on purpose. The preflight uses $1.25 and $2.50 per million tokens, including each stage's max output. Core selection is not requested and is recorded as `not_requested` with reason `evaluated separately`. Every billable attempt, including a schema repair, is reserved before dispatch. Provider retries are off for this experiment. A reservation is not expenditure. A timeout is possible spend. Unknown usage stays null. An empty scope returns `preflight_blocked` or `no_work` and does not return `completed`. Every selected pair has a terminal status. Reuse fingerprints cover the evidence payload, the model, the passage set, and the prompts. `new_spend.calls` counts dispatched attempts. Startup hashes use the axial evidence hash and the commit of this package's repository. `scripts/exp_axial_w1_manifest.py` writes a candidate manifest pinned to that commit. The note is [docs/exp-axial-w1.md](docs/exp-axial-w1.md).

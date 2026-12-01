@@ -1,6 +1,6 @@
 # Experiment exp-axial-w1
 
-Status: opt-in. Package `policy_version` stays `0.9.44`. The default axial planner, the default call ceilings (8 calls and 24,000 tokens), focused rereading, `pattern_min_cases` (2), and `one_document_one_respondent` (off) are unchanged. No LLM judge is added. This experiment does not call a model by itself. The caller passes the model. A test uses a fake.
+Status: opt-in. Package `policy_version` is `0.9.45`. The default axial planner, the default call ceilings (8 calls and 24,000 tokens), focused rereading, `pattern_min_cases` (2), and `one_document_one_respondent` (off) are unchanged. No LLM judge is added. This experiment does not call a model by itself. The caller passes the model. A test uses a fake.
 
 `exp_axial_w1` is the entry point. `axial_code` does not select this draw unless that entry point passes `experiment`.
 
@@ -14,7 +14,7 @@ The examined-pair file is a local path the caller passes. The package does not w
 
 ## Allowances
 
-Proposals, quote-copy retries, counterexamples, relation review, and saturation review each have their own allowance. Calls are not moved between them. Retries are a shared pool of 6, not one retry per proposal. Provider retries are disabled (`provider_max_attempts` 1, so `max_retries` is 0) because a provider retry is not a separate reserved attempt. Quote-copy retries and schema repairs go through the accounted pool, one reservation each, before the call is sent. For this experiment the coding ceiling is 36 calls and 216,000 input tokens. It bounds proposals, retries, and counterexamples. Relation review is not under that ceiling. Its allowance is one call per row. The package defaults stay 8 and 24,000. Worst case is one proposal per pair, 6 retries, one counterexample per row, one relation-review call per row, and 1 saturation-review call. A counterexample that does not fit the coding ceiling is `required_but_blocked`. The run does not finish with a row left unreviewed. The 8+4 workload is 30 coding calls and 180,000 coding input tokens, inside that ceiling. The 43-call and 258,000-input-token total for 8+4 includes relation review and saturation, so it is larger than the coding-only ceiling on purpose. Core selection is not part of that total.
+Proposals, quote-copy retries, counterexamples, relation review, and saturation review each have their own allowance. Calls are not moved between them. Retries are a shared pool of 6, not one retry per proposal. The package limiter uses `provider_max_attempts` 1. The chat model's own `max_retries` is forced to 0 before startup, and the run refuses to start when that value is not 0. Both are recorded. The model fingerprint includes `sdk_max_retries` and the request timeout. Quote-copy retries and schema repairs go through the accounted pool, one reservation each, before the call is sent. For this experiment the coding ceiling is 36 calls and 216,000 input tokens. It bounds proposals, retries, and counterexamples. Relation review is not under that ceiling. Its allowance is one call per row. The package defaults stay 8 and 24,000. Worst case is one proposal per pair, 6 retries, one counterexample per row, one relation-review call per row, and 1 saturation-review call. A counterexample that does not fit the coding ceiling is `required_but_blocked`. The run does not finish with a row left unreviewed. The 8+4 workload is 30 coding calls and 180,000 coding input tokens, inside that ceiling. The 43-call and 258,000-input-token total for 8+4 includes relation review and saturation, so it is larger than the coding-only ceiling on purpose. Core selection is not part of that total.
 
 ## Lexical eligibility
 
@@ -26,7 +26,7 @@ Prices are the frozen model config: $1.25 per million input tokens and $2.50 per
 
 The 16+8 worst case does not fit. Coding calls that can be sent are 36 (24 proposals, 6 retries, and 6 of the 24 required counterexamples). The other 18 counterexamples are `required_but_blocked`. Relation review is 24 calls. With saturation, that is 61 sent calls, 366,000 input tokens, 55,567 output tokens, and $0.596417. That is under the $0.60 hard cap and over the counterexample fit, so the draw still shrinks.
 
-The hard cap is $0.60. The kill guard is $0.55. Both apply before every billable attempt, including a schema repair. The reservation prices the estimated input and that stage's maximum output. A reservation is not expenditure. An estimate is not provider usage. Known input and output tokens are settled after the call. A timeout counts as that reservation's possible spend and leaves measured dollars null. Usage the provider did not report stays null. The attempt ledger records the attempt id, stage, payload fingerprint, status, estimated input, output allowance, provider usage, reservation, and settlement. The draw shrinks by 4 pairs until the worst case fits. The scope that fits is 8 same-respondent pairs and 4 lexical pairs: 12 proposals, 6 retries, 12 counterexamples, 12 relation reviews, and 1 saturation review. That is 43 calls, 258,000 input tokens, 37,681 output tokens, and $0.416702. No counterexample is `required_but_blocked`. There is no core line.
+The hard cap is $0.60. The kill guard is $0.55. Both apply before every billable attempt, including a schema repair. The reservation is that stage's ceiling: the 6,000-token input cap, or the request estimate when that is larger, plus the stage's maximum output. A reservation is not expenditure. Settled usage above the ceiling is `reservation_overshoot` and is included in later guard checks. An estimate is not provider usage. Known input and output tokens are settled after the call. A timeout counts as that reservation's possible spend and leaves measured dollars null. Usage the provider did not report stays null. The attempt ledger records the attempt id, stage, payload fingerprint, status, estimated input, output allowance, provider usage, reservation, and settlement. The draw shrinks by 4 pairs until the worst case fits. The scope that fits is 8 same-respondent pairs and 4 lexical pairs: 12 proposals, 6 retries, 12 counterexamples, 12 relation reviews, and 1 saturation review. That is 43 calls, 258,000 input tokens, 37,681 output tokens, and $0.416702. No counterexample is `required_but_blocked`. There is no core line.
 
 A run with nothing to send returns `preflight_blocked` or `no_work`, with the reason and zero calls. It does not return `completed`. A restart restores spending and unresolved reservations from the ledger and does not reset the stage allowances. A resumed result is not charged as a new attempt.
 
@@ -36,7 +36,7 @@ Core selection is disabled for this experiment. The report records `status` `not
 
 ## Pair coverage
 
-Every selected pair has one terminal status: `attempted`, `successfully_examined`, `empty_response`, `failed`, or `budget_blocked`. `new_pairs_examined` counts `successfully_examined` only. A pair that returned no relationship used to be omitted from that count, which is why a 12-pair round could be reported as 11 examined. The missing pair now keeps its own status.
+Every selected pair has one terminal status and a reason: `attempted`, `successfully_examined`, `empty_response` (`nothing_to_propose`), `failed` (`parse_failed` or `parse_failed_after_schema_repair`), or `budget_blocked` (the guard reason). `new_pairs_examined` counts `successfully_examined` only. A pair that returned no relationship used to be omitted from that count, which is why a 12-pair round could be reported as 11 examined. The missing pair now keeps its own status.
 
 ## Saturation
 
@@ -47,16 +47,16 @@ The planned saturation review is executed, or the report says it was `not_applic
 Each figure is null when it was not computed. The report breaks these out for same-respondent pairs, lexical pairs, and the round:
 
 - new pairs actually examined (`successfully_examined`)
-- grounded assertions per pair, from `downstream_eligible`, not from reviewer acceptance
-- reviewer accepted and reviewer rejected, kept apart from eligibility failures
-- additional supporting cases beyond the cases already on the two endpoints
-- eligibility failures by reason, with each reason kept; `accepted` is not a failure reason
+- grounded assertions: an anchored, validated quote that meets the evidence-tier rules, judged without the reviewer's decision and separately from `downstream_eligible`
+- reviewer accepted, reviewer rejected, and `downstream_eligible` counts, kept apart
+- supporting cases, and additional supporting cases that quote both endpoints and are not only the cited proposal passage
+- eligibility failures by specific reason (`tier_below_min_cases`, `disputed`, `not_accepted`, `no_anchored_quote`, and other named blocks). `accepted` and `ineligible` are not failure reasons
 - counterexample calls, returned assessments, and relevant assessments; relevance is null only when no assessment was returned
 - input tokens, dollars, and elapsed seconds
 
 ## Candidate manifest
 
-`python scripts/exp_axial_w1_manifest.py --out /tmp/exp-axial-w1-candidate.json` writes a versioned candidate manifest pinned to `git rev-parse HEAD` in this package repository. It uses the same JSON fingerprint scheme as a startup fingerprint. `--source` can add an export manifest from a local file. Do not commit that file, the study export, or Muse ids. The offline gate fixture stays `tests/fixtures/exp_axial_w1_freeze.json`. Merging does not refresh it.
+`python scripts/exp_axial_w1_manifest.py --out /tmp/exp-axial-w1-candidate.json` writes a versioned candidate manifest pinned to `git rev-parse HEAD` in this package repository. `model_config` is the same object the run hashes: the configured model (`--model`, default `grok-4.20-0309-non-reasoning`), `sdk_max_retries` 0, and `--timeout` (default 120). `--source` can add an export manifest from a local file. Do not commit that file, the study export, or Muse ids. The offline gate fixture stays `tests/fixtures/exp_axial_w1_freeze.json`. Merging does not refresh it.
 
 ## Startup
 

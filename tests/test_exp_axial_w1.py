@@ -517,12 +517,22 @@ def test_exp_axial_w1_unexamined_single_document_round(tmp_path):
     assert metrics["by_class"][CLASS_SAME]["new_pairs_examined"] == 8
     assert metrics["by_class"][CLASS_LEXICAL]["new_pairs_examined"] == 4
     assert metrics["overall"]["new_pairs_examined"] == 12
-    assert metrics["overall"]["grounded_assertions_per_pair"] == 0
-    assert metrics["overall"]["eligibility_failures_by_reason"]["reviewer_rejected"] == 12
+    assert metrics["overall"]["grounded_assertions"] > 0
+    assert metrics["overall"]["downstream_eligible"] == 0
+    assert metrics["overall"]["reviewer_accepted"] == 0
+    assert metrics["overall"]["grounded_assertions_per_pair"] == round(
+        metrics["overall"]["grounded_assertions"] / 12, 4
+    )
+    failures = metrics["overall"]["eligibility_failures_by_reason"]
+    assert failures["reviewer_rejected"] == 12
+    assert "ineligible" not in failures
+    assert "accepted" not in failures
+    assert "tier_below_min_cases" in failures
+    assert "not_accepted" in failures
     assert metrics["overall"]["counterexample_relevance"] is None
     assert metrics["overall"]["elapsed_seconds"] is not None
-    assert metrics["by_class"][CLASS_SAME]["additional_supporting_cases"] == 0
-    assert metrics["by_class"][CLASS_LEXICAL]["additional_supporting_cases"] == 0
+    assert metrics["by_class"][CLASS_SAME]["supporting_cases"] is not None
+    assert metrics["by_class"][CLASS_LEXICAL]["additional_supporting_cases"] is not None
     relevance = counterexample_relevance_by_class([], chosen)
     assert relevance["overall"]["counterexample_relevance"] is None
     assert relevance["overall"]["returned_assessments"] == 0
@@ -688,42 +698,183 @@ def test_an_interrupted_experiment_can_resume(tmp_path):
     assert finished["result"].interrupted is False
 
 
-def _round_is_empty(report) -> bool:
-    return report.get("round", []) == []
-
-
 def _coverage_holds(outcomes, selected) -> bool:
     if len(outcomes) != len(selected):
         return False
     allowed = {"attempted", "successfully_examined", "empty_response", "failed", "budget_blocked"}
     keys = set()
     for row in outcomes:
-        if row.get("status") not in allowed:
+        if row.get("status") not in allowed or not row.get("reason"):
             return False
         keys.add(tuple(sorted((row["from_id"], row["to_id"]))))
     return keys == set(selected)
 
 
-def test_checks_fail_when_the_behavior_is_broken():
-    """Mutation-style evidence. A broken report fails the same checks the gate uses."""
-    present = {"round": [{"from_id": "a", "to_id": "b"}]}
-    assert _round_is_empty(present) is False
-    assert _round_is_empty({}) is True
-    # The old lexical assertion was `report["round"] if "round" in report else [] == []`.
-    # Comparison binds first, so a non-empty round is still true.
-    old_expression = present["round"] if "round" in present else [] == []
-    assert old_expression
-    assert not _round_is_empty(present)
-    outcomes = [{"from_id": "a", "to_id": "b", "status": "successfully_examined"}]
-    selected = {("a", "b")}
-    assert _coverage_holds(outcomes, selected) is True
-    assert _coverage_holds(outcomes[:-1], selected) is False
-    dropped_status = [{"from_id": "a", "to_id": "b", "status": "examined"}]
-    assert _coverage_holds(dropped_status, selected) is False
-    reasons = {"reviewer_rejected": 1, "limited_document_support": 1}
+def test_prompt_log_empty_response_and_repair_failure_are_specific():
+    """These call the production pair reporter. Dropping the prompt-log branch fails them."""
+    from automated_grounded_theory.exp_axial_w1 import pair_outcomes
+
+    selected = [{"from_id": "a", "to_id": "b", "evidence_class": "same_respondent"}]
+    empty = pair_outcomes(
+        selected,
+        [],
+        [{
+            "kind": "axial_proposal",
+            "status": "validated",
+            "pairs": [{"from_id": "a", "to_id": "b"}],
+            "response": {"relationships": [], "nothing_to_propose": True},
+        }],
+    )
+    assert empty[0]["status"] == "empty_response"
+    assert empty[0]["reason"] == "nothing_to_propose"
+    unrepaired = pair_outcomes(
+        selected,
+        [],
+        [{
+            "kind": "axial_proposal",
+            "status": "parse_failed",
+            "reason": "malformed",
+            "pairs": [{"from_id": "a", "to_id": "b"}],
+            "response": {},
+        }],
+    )
+    assert unrepaired[0]["status"] == "failed"
+    assert unrepaired[0]["reason"] == "parse_failed"
+    repaired = pair_outcomes(
+        selected,
+        [],
+        [
+            {
+                "kind": "axial_proposal",
+                "status": "parse_failed",
+                "pairs": [{"from_id": "a", "to_id": "b"}],
+                "response": {},
+            },
+            {
+                "kind": "schema_repair",
+                "status": "validated",
+                "pairs": [{"from_id": "a", "to_id": "b"}],
+                "parsed": {"relationships": []},
+            },
+            {
+                "kind": "axial_proposal",
+                "status": "parse_failed",
+                "pairs": [{"from_id": "a", "to_id": "b"}],
+                "response": {},
+            },
+        ],
+    )
+    assert repaired[0]["reason"] == "parse_failed_after_schema_repair"
+    assert unrepaired[0]["reason"] != repaired[0]["reason"]
+
+
+def test_grounded_ignores_the_reviewer_and_downstream_eligibility():
+    from automated_grounded_theory.exp_axial_w1 import CLASS_SAME, assertion_is_grounded, build_metrics
+
+    anchored = {
+        "from_id": "a",
+        "to_id": "b",
+        "evidence_tier": 1,
+        "evidence_condition": "anchored",
+        "downstream_eligible": False,
+        "reviewer_disposition": "rejected",
+        "endpoint_anchoring": [
+            {"endpoint": "from", "anchored": True, "quote": "amber basalt here", "reason": ""},
+            {"endpoint": "to", "anchored": True, "quote": "amber basalt here", "reason": ""},
+        ],
+        "supporting_cases": [
+            {"case_id": "cited", "both_endpoints": True, "passage_ids": ["p-cited"]},
+            {"case_id": "other", "both_endpoints": True, "passage_ids": ["p-other"]},
+        ],
+        "passage_id": "p-cited",
+    }
+    assert assertion_is_grounded(anchored) is True
+    assert assertion_is_grounded({**anchored, "downstream_eligible": True, "reviewer_disposition": "accepted"}) is True
+    bare = {**anchored, "endpoint_anchoring": []}
+    assert assertion_is_grounded(bare) is False
+    metrics = build_metrics(
+        round_rows=[{"from_id": "a", "to_id": "b", "evidence_class": CLASS_SAME}],
+        relationships=[anchored],
+        prompt_log=[],
+        elapsed_seconds=None,
+        token_prices=None,
+    )
+    overall = metrics["overall"]
+    assert overall["grounded_assertions"] == 1
+    assert overall["grounded_assertions_per_pair"] == 1
+    assert overall["reviewer_accepted"] == 0
+    assert overall["reviewer_rejected"] == 1
+    assert overall["downstream_eligible"] == 0
+    assert overall["supporting_cases"] == 2
+    assert overall["additional_supporting_cases"] == 1
+    reasons = overall["eligibility_failures_by_reason"]
+    assert "ineligible" not in reasons
     assert "accepted" not in reasons
-    broken_reasons = {"accepted": 2}
-    assert "accepted" in broken_reasons
+    assert "tier_below_min_cases" in reasons
+    assert "not_accepted" in reasons
+
+
+def test_metrics_tokens_and_dollars_match_the_ledger():
+    from automated_grounded_theory.exp_axial_w1 import ledger_measured_spend
+
+    ledger = [
+        {
+            "status": "settled",
+            "stage": "axial_proposal",
+            "provider_usage": {"input_tokens": 30, "output_tokens": 12},
+            "settlement": {"dollars": 0.000067, "kind": "usage"},
+        },
+        {
+            "status": "settled",
+            "stage": "schema_repair",
+            "provider_usage": {"input_tokens": 40, "output_tokens": 10},
+            "settlement": {"dollars": 0.000075, "kind": "usage"},
+        },
+        {
+            "status": "settled",
+            "stage": "axial_saturation_review",
+            "provider_usage": {"input_tokens": 6000, "output_tokens": 100},
+            "settlement": {"dollars": 0.00775, "kind": "usage"},
+        },
+        {"status": "budget_blocked", "stage": "axial_counterexample", "provider_usage": None, "settlement": None},
+    ]
+    measured = ledger_measured_spend(ledger)
+    assert measured["input_tokens"] == 6070
+    assert measured["output_tokens"] == 122
+    assert measured["dollars"] == 0.007892
+    unknown = ledger + [{
+        "status": "timeout",
+        "stage": "axial_relation_review",
+        "provider_usage": None,
+        "settlement": {"dollars": None, "kind": "timeout"},
+    }]
+    assert ledger_measured_spend(unknown)["dollars"] is None
+    assert ledger_measured_spend(unknown)["input_tokens"] is None
+
+
+def test_sdk_max_retries_must_be_zero():
+    from automated_grounded_theory.axial import AxialError
+    from automated_grounded_theory.exp_axial_w1 import force_sdk_max_retries
+
+    class _Retries:
+        def __init__(self):
+            self.max_retries = 2
+
+    model = _Retries()
+    assert force_sdk_max_retries(model) == 0
+    assert model.max_retries == 0
+
+    class _Locked:
+        @property
+        def max_retries(self):
+            return 2
+
+        @max_retries.setter
+        def max_retries(self, value):
+            raise RuntimeError("locked")
+
+    with pytest.raises(AxialError, match="refused to start"):
+        force_sdk_max_retries(_Locked())
 
 
 def test_a_reservation_is_not_expenditure_and_a_timeout_is_possible_spend():
@@ -828,8 +979,13 @@ def test_exp_axial_w1_integration_gate(tmp_path):
     repairs = [row for row in ledger_at_pause if row["stage"] == "schema_repair"]
     assert repairs
     assert repairs[0]["status"] == "settled"
+    assert repairs[0]["reservation"] is not None
+    assert isinstance(repairs[0]["reservation"], dict)
     assert repairs[0]["reservation"]["dollars"] > 0
+    assert repairs[0]["reservation"]["input_tokens"] >= repairs[0]["estimated_input"]
     assert repairs[0]["provider_usage"]["input_tokens"] != repairs[0]["estimated_input"]
+    assert paused["sdk_max_retries"] == 0
+    assert coder.max_retries == 0
     assert coder.repair_calls == 1
     spent_at_pause = paused["result"].metadata["exp_dollars_spent"]
     calls_at_pause = paused["new_spend"]["calls"]
@@ -907,6 +1063,9 @@ def test_exp_axial_w1_integration_gate(tmp_path):
     by_status = finished["pair_coverage"]["by_status"]
     assert by_status.get("empty_response") == 1
     assert by_status.get("successfully_examined") == len(selected) - 1
+    empty_rows = [row for row in outcomes if row["status"] == "empty_response"]
+    assert empty_rows[0]["reason"] == "nothing_to_propose"
+    assert all(row.get("reason") for row in outcomes)
     assert finished["metrics"]["overall"]["new_pairs_examined"] == len(selected) - 1
     assert "accepted" not in (finished["metrics"]["overall"].get("eligibility_failures_by_reason") or {})
     counter = finished["counterexamples"]
@@ -925,8 +1084,17 @@ def test_exp_axial_w1_integration_gate(tmp_path):
         if row["stage"] == "axial_counterexample" and row["status"] == "settled"
     ]
     assert sent_counter
-    assert sent_counter[0]["reservation"]["dollars"] != sent_counter[0]["settlement"]["dollars"]
-    assert finished["new_spend"]["dollars"] == finished["result"].metadata["exp_dollars_spent"]
+    assert sent_counter[0]["reservation"] is not None
+    assert sent_counter[0]["overshoot"] is not None
+    assert sent_counter[0]["overshoot"]["input_tokens"] > 0
+    assert finished["reservation_overshoot"]["attempts"] >= 1
+    from automated_grounded_theory.exp_axial_w1 import ledger_measured_spend
+
+    measured = ledger_measured_spend(finished["attempt_ledger"])
+    assert finished["metrics"]["overall"]["input_tokens"] == measured["input_tokens"]
+    assert finished["metrics"]["overall"]["dollars"] == measured["dollars"]
+    assert finished["new_spend"]["dollars"] == measured["dollars"]
+    assert finished["new_spend"]["input_tokens"] == measured["input_tokens"]
 
 
 def test_candidate_manifest_pins_the_package_head(tmp_path):
@@ -944,7 +1112,11 @@ def test_candidate_manifest_pins_the_package_head(tmp_path):
     assert payload["fingerprint_scheme"]["json"]["ensure_ascii"] is False
     assert payload["prompts"] == frozen["prompts"]
     assert payload["eligibility_rules"] == frozen["eligibility_rules"]
+    assert payload["model"] == "grok-4.20-0309-non-reasoning"
+    assert payload["sdk_max_retries"] == 0
+    assert payload["timeout"] == 120
     assert payload["export_manifest"] is None
+    assert "unspecified" not in out.read_text(encoding="utf-8")
     assert payload["prices"]["input_usd_per_million"] == 1.25
     assert payload["prices"]["output_usd_per_million"] == 2.50
     assert "6766bd28fc27cf41" not in out.read_text(encoding="utf-8")

@@ -54,10 +54,12 @@ LEXICAL_ELIGIBILITY_STATEMENT = (
     "distinctive stems of each endpoint. pattern_min_cases does not admit or exclude the class. "
     "It still governs whether a finished relationship is downstream-eligible."
 )
+EXPERIMENT_MODEL_NAME = "grok-4.20-0309-non-reasoning"
+DEFAULT_REQUEST_TIMEOUT = 120.0
 FROZEN_TOKEN_PRICES = {
     "input_usd_per_million": INPUT_USD_PER_MILLION,
     "output_usd_per_million": OUTPUT_USD_PER_MILLION,
-    "model": "grok-4.20-0309-non-reasoning",
+    "model": EXPERIMENT_MODEL_NAME,
     "source": "evaluation_plan.LIVE_PLAN prices",
 }
 
@@ -162,7 +164,84 @@ def _as_book(codebook: Any) -> dict[str, dict]:
     return _book(codebook)
 
 
-def startup_fingerprint(source: Mapping[str, Any], model: Any, *, commit: str | None = None) -> dict[str, Any]:
+def force_sdk_max_retries(model: Any) -> int:
+    """Set the chat model's own retry count to 0. Refuse when that does not hold.
+
+    ``provider_max_attempts`` only covers this package's limiter. LangChain
+    chat models retry on their own (``max_retries``, often 2) unless this is 0.
+    """
+    if model is None or isinstance(model, str):
+        raise AxialError(
+            "exp-axial-w1 refused to start. The chat model must expose max_retries so it can be set to 0."
+        )
+    try:
+        setattr(model, "max_retries", 0)
+    except Exception:
+        try:
+            object.__setattr__(model, "max_retries", 0)
+        except Exception as exc:
+            raise AxialError(
+                "exp-axial-w1 refused to start. The chat model's max_retries could not be set to 0."
+            ) from exc
+    current = getattr(model, "max_retries", None)
+    if current != 0:
+        raise AxialError(
+            f"exp-axial-w1 refused to start. SDK max_retries is {current!r}, not 0."
+        )
+    return 0
+
+
+def configured_timeout(model: Any, requested: float | None) -> float | None:
+    """The timeout that belongs in the model fingerprint."""
+    if model is not None and not isinstance(model, str):
+        for name in ("timeout", "request_timeout"):
+            value = getattr(model, name, None)
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)):
+                return float(value)
+    if requested is None:
+        return None
+    return float(requested)
+
+
+def experiment_model_config(model: Any, *, timeout: float | None) -> dict[str, Any]:
+    """Model, settings, SDK retries, and timeout. The manifest uses this too."""
+    if model is None:
+        described = EXPERIMENT_MODEL_NAME
+        settings: dict[str, Any] = {"model": EXPERIMENT_MODEL_NAME}
+        retries = 0
+    elif isinstance(model, str):
+        described = describe_model(model)
+        settings = chat_model_settings(model)
+        retries = 0
+    else:
+        described = describe_model(model)
+        settings = chat_model_settings(model)
+        current = getattr(model, "max_retries", 0)
+        try:
+            retries = int(current)
+        except (TypeError, ValueError):
+            retries = current
+    return {
+        "model": described,
+        "settings": settings,
+        "sdk_max_retries": retries,
+        "timeout": timeout,
+        "prices": {
+            "input_usd_per_million": FROZEN_TOKEN_PRICES["input_usd_per_million"],
+            "output_usd_per_million": FROZEN_TOKEN_PRICES["output_usd_per_million"],
+        },
+    }
+
+
+def startup_fingerprint(
+    source: Mapping[str, Any],
+    model: Any,
+    *,
+    commit: str | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
     """Commit, export manifest, model config, prompts, and eligibility rules.
 
     The export manifest is the axial evidence hash, which already accepts a
@@ -190,14 +269,7 @@ def startup_fingerprint(source: Mapping[str, Any], model: Any, *, commit: str | 
     return {
         "commit": _git_commit() if commit is None else str(commit),
         "export_manifest": manifest,
-        "model_config": _sha({
-            "model": describe_model(model),
-            "settings": chat_model_settings(model),
-            "prices": {
-                "input_usd_per_million": FROZEN_TOKEN_PRICES["input_usd_per_million"],
-                "output_usd_per_million": FROZEN_TOKEN_PRICES["output_usd_per_million"],
-            },
-        }),
+        "model_config": _sha(experiment_model_config(model, timeout=timeout)),
         "prompts": _sha(_all_prompts()),
         "eligibility_rules": eligibility,
     }
@@ -725,10 +797,13 @@ def core_differs(current: Mapping[str, Any], baseline: Mapping[str, Any] | None)
 def _class_metrics() -> dict[str, Any]:
     return {
         "new_pairs_examined": None,
+        "grounded_assertions": None,
         "grounded_assertions_per_pair": None,
-        "additional_supporting_cases": None,
         "reviewer_accepted": None,
         "reviewer_rejected": None,
+        "downstream_eligible": None,
+        "supporting_cases": None,
+        "additional_supporting_cases": None,
         "eligibility_failures_by_reason": None,
         "counterexample_calls": None,
         "counterexample_returned": None,
@@ -746,21 +821,103 @@ def _disposition(row: Mapping[str, Any]) -> str:
     ).strip().casefold()
 
 
+def _tier_number(row: Mapping[str, Any]) -> int | None:
+    value = row.get("evidence_tier")
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def assertion_is_grounded(row: Mapping[str, Any]) -> bool:
+    """Anchored, validated quote under the evidence-tier rules.
+
+    The reviewer's disposition and ``downstream_eligible`` are not consulted.
+    Both endpoints must be anchored by a verbatim quote, and the evidence tier
+    must have been assigned. Disputed and unaccepted rows can still be grounded.
+    """
+    if not isinstance(row, Mapping) or row.get("synthetic"):
+        return False
+    flags = {str(item) for item in (row.get("flags") or [])}
+    if "quotes_not_in_cited_passage" in flags:
+        return False
+    if str(row.get("evidence_condition") or "") == "unanchored":
+        return False
+    ends = [item for item in (row.get("endpoint_anchoring") or []) if isinstance(item, Mapping)]
+    if len(ends) < 2 or any(item.get("anchored") is not True for item in ends):
+        return False
+    for item in ends:
+        if str(item.get("reason") or "") in {"quote_not_verbatim", "missing_quote"}:
+            return False
+        if not str(item.get("quote") or "").strip():
+            return False
+    return _tier_number(row) is not None
+
+
 def _evidence_failure_reasons(row: Mapping[str, Any]) -> list[str]:
-    """Eligibility failures from the evidence rules. Acceptance is not one of them."""
+    """Specific eligibility causes. ``accepted`` and ``ineligible`` are not used."""
+    if row.get("downstream_eligible") is True:
+        return []
     found: list[str] = []
+
+    def add(reason: str) -> None:
+        if reason and reason not in {"accepted", "ineligible"} and reason not in found:
+            found.append(reason)
+
     blocks = row.get("eligibility_blocks")
     if isinstance(blocks, list):
         for block in blocks:
-            text = str(block or "").strip()
-            if text and text != "accepted" and text not in found:
-                found.append(text)
-    reason = str(row.get("eligibility_reason") or "").strip()
-    if reason and reason != "accepted" and reason not in found:
-        found.append(reason)
-    if row.get("downstream_eligible") is not True and not found:
-        found.append("ineligible")
-    return [item for item in found if item != "accepted"]
+            add(str(block or "").strip())
+    flags = {str(item) for item in (row.get("flags") or [])}
+    tier = _tier_number(row)
+    if tier is None or tier < 2:
+        add("tier_below_min_cases")
+    if str(row.get("evidence_condition") or "") == "disputed" or "disputed" in flags:
+        add("disputed")
+    ends = [item for item in (row.get("endpoint_anchoring") or []) if isinstance(item, Mapping)]
+    anchored = len(ends) >= 2 and all(item.get("anchored") is True for item in ends)
+    if (
+        not anchored
+        or str(row.get("evidence_condition") or "") == "unanchored"
+        or "quotes_not_in_cited_passage" in flags
+    ):
+        add("no_anchored_quote")
+    if _disposition(row) not in {"accepted", "verified"}:
+        add("not_accepted")
+    return found
+
+
+def _supporting_case_counts(rows: Sequence[Mapping[str, Any]]) -> tuple[int | None, int | None]:
+    """All supporting cases, and cases that newly support the relationship.
+
+    A case is additional when it quotes both endpoints and is not only the
+    passage the proposal cites. Cases that merely carry one endpoint code
+    are not new support for the link.
+    """
+    known = False
+    supporting = 0
+    additional = 0
+    for row in rows:
+        cases = row.get("supporting_cases")
+        if not isinstance(cases, list):
+            continue
+        known = True
+        cited = str(row.get("passage_id") or "")
+        for case in cases:
+            if not isinstance(case, Mapping) or not case.get("case_id"):
+                continue
+            supporting += 1
+            if case.get("both_endpoints") is not True:
+                continue
+            passage_ids = {str(item) for item in (case.get("passage_ids") or []) if str(item)}
+            if cited and passage_ids and passage_ids <= {cited}:
+                continue
+            additional += 1
+    if not known:
+        return None, None
+    return supporting, additional
 
 
 def build_metrics(
@@ -773,21 +930,20 @@ def build_metrics(
 ) -> dict[str, Any]:
     """Per-class metrics. A figure that was not computed stays null."""
     by_pair: dict[tuple[str, str], str] = {}
-    original_cases: dict[tuple[str, str], set[str]] = {}
     for row in round_rows:
         if isinstance(row, Mapping):
             key = _pair_key(row)
             by_pair[key] = str(row.get("evidence_class") or row.get("band") or "")
-            if isinstance(row.get("original_case_ids"), list):
-                original_cases[key] = {str(item) for item in row["original_case_ids"] if str(item)}
     classes = (CLASS_SAME, CLASS_LEXICAL)
     examined = {name: 0 for name in classes}
     seen_pairs: set[tuple[str, str]] = set()
     grounded = {name: 0 for name in classes}
     accepted = {name: 0 for name in classes}
     rejected = {name: 0 for name in classes}
+    eligible = {name: 0 for name in classes}
+    supporting = {name: 0 for name in classes}
     additional = {name: 0 for name in classes}
-    additional_known = {name: False for name in classes}
+    support_known = {name: False for name in classes}
     failures: dict[str, dict[str, int]] = {name: {} for name in classes}
     grouped: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
     for row in relationships:
@@ -802,15 +958,13 @@ def build_metrics(
             continue
         seen_pairs.add(key)
         examined[evidence_class] += 1
-        dispositions = {_disposition(row) for row in rows}
-        if "accepted" in dispositions or "verified" in dispositions:
-            accepted[evidence_class] += 1
-        if "rejected" in dispositions or "reject" in dispositions:
-            rejected[evidence_class] += 1
+        grounded[evidence_class] += sum(1 for row in rows if assertion_is_grounded(row))
+        accepted[evidence_class] += sum(1 for row in rows if _disposition(row) in {"accepted", "verified"})
+        rejected[evidence_class] += sum(1 for row in rows if _disposition(row) in {"rejected", "reject"})
+        eligible[evidence_class] += sum(1 for row in rows if row.get("downstream_eligible") is True)
+        if any(_disposition(row) in {"rejected", "reject"} for row in rows):
             failures[evidence_class]["reviewer_rejected"] = failures[evidence_class].get("reviewer_rejected", 0) + 1
-        if any(row.get("downstream_eligible") is True for row in rows):
-            grounded[evidence_class] += 1
-        else:
+        if not any(row.get("downstream_eligible") is True for row in rows):
             pair_reasons: list[str] = []
             for row in rows:
                 for reason in _evidence_failure_reasons(row):
@@ -818,17 +972,11 @@ def build_metrics(
                         pair_reasons.append(reason)
             for reason in pair_reasons:
                 failures[evidence_class][reason] = failures[evidence_class].get(reason, 0) + 1
-        row = rows[0]
-        original = original_cases.get(key)
-        cases = {
-            str(item.get("case_id"))
-            for item in (row.get("supporting_cases") or [])
-            if isinstance(item, Mapping) and item.get("case_id")
-        }
-        if original is None:
-            continue
-        additional_known[evidence_class] = True
-        additional[evidence_class] += len(cases - original)
+        support_n, extra_n = _supporting_case_counts(rows)
+        if support_n is not None and extra_n is not None:
+            support_known[evidence_class] = True
+            supporting[evidence_class] += support_n
+            additional[evidence_class] += extra_n
     in_rate, _out_rate = _prices(token_prices)
     tokens = {name: 0 for name in classes}
     tokens_known = {name: False for name in classes}
@@ -860,11 +1008,14 @@ def build_metrics(
         count = examined[name]
         if count:
             metrics["new_pairs_examined"] = count
+            metrics["grounded_assertions"] = grounded[name]
             metrics["grounded_assertions_per_pair"] = round(grounded[name] / count, 4)
             metrics["reviewer_accepted"] = accepted[name]
             metrics["reviewer_rejected"] = rejected[name]
+            metrics["downstream_eligible"] = eligible[name]
             metrics["eligibility_failures_by_reason"] = dict(failures[name])
-        if additional_known[name]:
+        if support_known[name]:
+            metrics["supporting_cases"] = supporting[name]
             metrics["additional_supporting_cases"] = additional[name]
         metrics["counterexample_relevance"] = relevance[name]
         if tokens_known[name]:
@@ -880,15 +1031,18 @@ def build_metrics(
     overall = _class_metrics()
     if total_examined:
         overall["new_pairs_examined"] = total_examined
+        overall["grounded_assertions"] = sum(grounded.values())
         overall["grounded_assertions_per_pair"] = round(sum(grounded.values()) / total_examined, 4)
         overall["reviewer_accepted"] = sum(accepted.values())
         overall["reviewer_rejected"] = sum(rejected.values())
+        overall["downstream_eligible"] = sum(eligible.values())
         merged: dict[str, int] = {}
         for name in classes:
             for reason, count in failures[name].items():
                 merged[reason] = merged.get(reason, 0) + count
         overall["eligibility_failures_by_reason"] = merged
-    if any(additional_known.values()):
+    if any(support_known.values()):
+        overall["supporting_cases"] = sum(supporting.values())
         overall["additional_supporting_cases"] = sum(additional.values())
     if any(tokens_known.values()):
         overall["input_tokens"] = sum(tokens.values())
@@ -1136,7 +1290,10 @@ def reserve_attempt(
     pricing = stage if stage in STAGE_MAX_OUTPUT else "axial_proposal"
     allowance = _output_allowance(pricing) if output_allowance is None else int(output_allowance)
     estimate = max(0, int(input_estimate))
-    blocked = dispatch_spend_gate(metadata, pricing, estimate, allowance)
+    # The reservation is the stage ceiling, not the smaller request estimate.
+    # Settled usage above this ceiling is an overshoot and is flagged.
+    bound_input = max(estimate, REQUEST_INPUT_CAP)
+    blocked = dispatch_spend_gate(metadata, pricing, bound_input, allowance)
     identifier = attempt_id or _next_attempt_id(metadata)
     if blocked:
         return _append_attempt(metadata, {
@@ -1150,8 +1307,9 @@ def reserve_attempt(
             "provider_usage": None,
             "reservation": None,
             "settlement": None,
+            "overshoot": None,
         })
-    dollars = round(_worst_case_call_cost(pricing, estimate, allowance), 6)
+    dollars = round(_worst_case_call_cost(pricing, bound_input, allowance), 6)
     return _append_attempt(metadata, {
         "attempt_id": identifier,
         "stage": stage,
@@ -1162,7 +1320,7 @@ def reserve_attempt(
         "output_allowance": allowance,
         "provider_usage": None,
         "reservation": {
-            "input_tokens": estimate,
+            "input_tokens": bound_input,
             "output_tokens": allowance,
             "dollars": dollars,
         },
@@ -1224,9 +1382,21 @@ def settle_attempt(
     input_n = int((usage or {}).get("input_tokens") or 0)
     output_n = int((usage or {}).get("output_tokens") or 0)
     spent = input_n / 1_000_000 * in_rate + output_n / 1_000_000 * out_rate
+    reserved_input = int(reservation.get("input_tokens") or 0)
+    reserved_output = int(reservation.get("output_tokens") or 0)
     row["status"] = "settled"
     row["provider_usage"] = {"input_tokens": input_n, "output_tokens": output_n}
     row["settlement"] = {"dollars": round(spent, 6), "possible_dollars": round(spent, 6), "kind": "usage"}
+    extra_input = max(0, input_n - reserved_input)
+    extra_output = max(0, output_n - reserved_output)
+    if extra_input or extra_output:
+        row["overshoot"] = {
+            "input_tokens": extra_input,
+            "output_tokens": extra_output,
+            "dollars": round(max(0.0, spent - reserved), 6),
+        }
+    else:
+        row["overshoot"] = None
     restore_spend_from_ledger(metadata)
     return row
 
@@ -1483,65 +1653,92 @@ def pair_outcomes(
         classes[key] = str(row.get("evidence_class") or row.get("band") or "")
         order.append(key)
     status: dict[tuple[str, str], str] = {}
+    reasons: dict[tuple[str, str], str] = {}
+    repair_validated: set[tuple[str, str]] = set()
 
-    def put(key: tuple[str, str], label: str) -> None:
+    def put(key: tuple[str, str], label: str, reason: str) -> None:
         if key not in classes or label not in TERMINAL_PAIR_STATUS:
             return
         current = status.get(key)
         if current is None or _pair_status_rank(label) >= _pair_status_rank(current):
             status[key] = label
+            reasons[key] = reason
+
+    def pair_keys(pairs: Sequence[Any]) -> list[tuple[str, str]]:
+        found = []
+        for pair in pairs:
+            if isinstance(pair, Mapping):
+                found.append(_pair_key(pair))
+        return found
 
     for row in reuse_ledger or []:
         if isinstance(row, Mapping) and str(row.get("decision") or "") == "accepted":
-            put(_pair_key(row), "successfully_examined")
+            put(_pair_key(row), "successfully_examined", "reused")
     budget_reasons = {"kill_guard", "hard_cap", "call_allowance", "token_allowance", "dollar_allowance", "budget"}
+    open_pairs: list[tuple[str, str]] = []
     for entry in prompt_log or []:
         if not isinstance(entry, Mapping):
             continue
         kind = str(entry.get("kind") or entry.get("checkpoint") or "")
+        entry_pairs = pair_keys(entry.get("pairs") if isinstance(entry.get("pairs"), list) else [])
+        if kind == "schema_repair":
+            touched = entry_pairs or open_pairs
+            entry_status = str(entry.get("status") or "")
+            if entry_status in {"validated", "settled"} or (
+                entry_status not in {"not_sent", "omitted", "refused", "parse_failed", "schema_unparsed", "error"}
+                and entry.get("parsed")
+            ):
+                repair_validated.update(key for key in touched if key in classes)
+            elif entry_status in {"schema_unparsed", "error", "parse_failed"}:
+                for key in touched:
+                    why = "parse_failed_after_schema_repair" if key in repair_validated else "parse_failed"
+                    put(key, "failed", why)
+            continue
         if kind not in {"axial_proposal", "statement_copy_retry"} and entry.get("statement_copy_retry") is not True:
             continue
-        pairs = entry.get("pairs") if isinstance(entry.get("pairs"), list) else []
+        if entry_pairs:
+            open_pairs = entry_pairs
         entry_status = str(entry.get("status") or "")
         reason = str(entry.get("reason") or "")
         response = entry.get("response") if isinstance(entry.get("response"), Mapping) else {}
         parsed = entry.get("parsed") if isinstance(entry.get("parsed"), Mapping) else {}
-        for pair in pairs:
-            if not isinstance(pair, Mapping):
-                continue
-            key = _pair_key(pair)
+        for key in entry_pairs:
             if entry_status in {"not_sent", "omitted", "refused", "deferred"} and reason in budget_reasons:
-                put(key, "budget_blocked")
+                put(key, "budget_blocked", reason or "budget_blocked")
             elif entry_status == "reused":
-                put(key, "successfully_examined")
+                put(key, "successfully_examined", "reused")
             elif entry_status in {"schema_unparsed", "error", "parse_failed"}:
-                put(key, "failed")
+                why = "parse_failed_after_schema_repair" if key in repair_validated else "parse_failed"
+                put(key, "failed", why)
             elif response.get("nothing_to_propose") is True or parsed.get("nothing_to_propose") is True:
-                put(key, "empty_response")
+                put(key, "empty_response", "nothing_to_propose")
             elif entry_status not in {"omitted", "deferred", "refused", "not_sent"}:
-                put(key, "attempted")
+                put(key, "attempted", "call_sent")
     stored = pair_terminal_status if isinstance(pair_terminal_status, Mapping) else {}
     for label, value in stored.items():
         parts = str(label).split("|")
         if len(parts) != 2:
             continue
         if str(value) == "nothing_to_propose":
-            put((parts[0], parts[1]) if parts[0] <= parts[1] else (parts[1], parts[0]), "empty_response")
-    examined_keys = set()
+            key = (parts[0], parts[1]) if parts[0] <= parts[1] else (parts[1], parts[0])
+            put(key, "empty_response", "nothing_to_propose")
     for row in relationships:
         if not isinstance(row, Mapping) or row.get("synthetic"):
             continue
         key = _pair_key(row)
         if key in classes:
-            examined_keys.add(key)
-            put(key, "successfully_examined")
+            put(key, "successfully_examined", reasons.get(key) if reasons.get(key) == "reused" else "relationship_recorded")
     if stop_reason in budget_reasons or any(value == "budget_blocked" for value in status.values()):
         for key in order:
             if key not in status:
-                put(key, "budget_blocked")
+                put(key, "budget_blocked", stop_reason or "budget_blocked")
     for key in order:
         if key not in status:
-            put(key, "failed")
+            why = "parse_failed_after_schema_repair" if key in repair_validated else "parse_failed"
+            put(key, "failed", why)
+    for key in order:
+        if status.get(key) == "failed" and key in repair_validated:
+            reasons[key] = "parse_failed_after_schema_repair"
     rows = []
     for key in order:
         rows.append({
@@ -1549,6 +1746,7 @@ def pair_outcomes(
             "to_id": key[1],
             "evidence_class": classes[key],
             "status": status.get(key) or "failed",
+            "reason": reasons.get(key) or "parse_failed",
         })
     return rows
 
@@ -1622,6 +1820,48 @@ def saturation_record(
     return {"status": "not_applicable", "reason": "saturation_review_did_not_run", "calls": 0}
 
 
+def ledger_measured_spend(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Tokens and dollars from every dispatched attempt. Unknown usage stays null."""
+    input_tokens = 0
+    output_tokens = 0
+    dollars = 0.0
+    saw = False
+    for row in rows:
+        if str(row.get("status") or "") not in DISPATCHED_ATTEMPT:
+            continue
+        saw = True
+        usage = row.get("provider_usage")
+        settlement = row.get("settlement") if isinstance(row.get("settlement"), Mapping) else {}
+        if not isinstance(usage, Mapping) or settlement.get("dollars") is None:
+            return {"input_tokens": None, "output_tokens": None, "dollars": None}
+        input_tokens += int(usage.get("input_tokens") or 0)
+        output_tokens += int(usage.get("output_tokens") or 0)
+        dollars += float(settlement["dollars"])
+    if not saw:
+        return {"input_tokens": 0, "output_tokens": 0, "dollars": 0.0}
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "dollars": round(dollars, 6),
+    }
+
+
+def _overshoot_report(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    flagged = []
+    for row in rows:
+        overshoot = row.get("overshoot")
+        if not isinstance(overshoot, Mapping):
+            continue
+        flagged.append({
+            "attempt_id": row.get("attempt_id"),
+            "stage": row.get("stage"),
+            "overshoot": dict(overshoot),
+        })
+    if not flagged:
+        return None
+    return {"attempts": len(flagged), "rows": flagged}
+
+
 def spend_from_ledger(metadata: Mapping[str, Any]) -> dict[str, Any]:
     """Expenditure is settled known usage. Reservations and estimates are not."""
     if isinstance(metadata, dict):
@@ -1666,7 +1906,14 @@ def exp_axial_w1(
         raise AxialError("exp-axial-w1 does not change pattern_min_cases.")
     if bool(axial_kwargs.get("one_document_one_respondent", False)):
         raise AxialError("exp-axial-w1 keeps one_document_one_respondent off.")
-    current = startup_fingerprint(source, model, commit=commit)
+    sdk_max_retries = force_sdk_max_retries(model)
+    requested_timeout = axial_kwargs.get("axial_request_timeout", DEFAULT_REQUEST_TIMEOUT)
+    try:
+        requested_timeout_n = float(requested_timeout)
+    except (TypeError, ValueError):
+        requested_timeout_n = DEFAULT_REQUEST_TIMEOUT
+    run_timeout = configured_timeout(model, requested_timeout_n)
+    current = startup_fingerprint(source, model, commit=commit, timeout=run_timeout)
     mismatched = fingerprint_differences(frozen_fingerprints, current)
     if mismatched:
         raise AxialError(
@@ -1718,6 +1965,8 @@ def exp_axial_w1(
         "draw_method": "direct_seeded_draw",
         "new_spend": {"calls": 0, "input_tokens": 0, "dollars": 0, "elapsed_seconds": 0},
         "core": _core_record(),
+        "sdk_max_retries": sdk_max_retries,
+        "timeout": run_timeout,
     }
     del baseline_core
     if draw["status"] != "selected":
@@ -1769,8 +2018,10 @@ def exp_axial_w1(
         "kill_guard_usd": KILL_GUARD_USD,
         "provider_max_attempts": 1,
         "provider_retries": "disabled",
+        "sdk_max_retries": sdk_max_retries,
+        "timeout": run_timeout,
         "provider_retry_note": (
-            "Provider retries are not reserved as separate attempts, so max_retries is 0. "
+            "Provider retries and the chat model's max_retries are 0. "
             "Quote-copy retries and schema repairs are dispatched through the accounted pool."
         ),
     }
@@ -1885,5 +2136,16 @@ def exp_axial_w1(
         "new_spend": spend,
         "provider_retries": "disabled",
         "provider_max_attempts": 1,
+        "sdk_max_retries": sdk_max_retries,
+        "timeout": run_timeout,
+        "reservation_overshoot": _overshoot_report(ledger),
     })
+    measured = ledger_measured_spend(ledger)
+    metrics["overall"]["input_tokens"] = measured["input_tokens"]
+    metrics["overall"]["output_tokens"] = measured["output_tokens"]
+    metrics["overall"]["dollars"] = measured["dollars"]
+    report["metrics"] = metrics
+    if measured["dollars"] is not None:
+        report["new_spend"]["dollars"] = measured["dollars"]
+        report["new_spend"]["input_tokens"] = measured["input_tokens"]
     return report
