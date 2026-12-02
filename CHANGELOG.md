@@ -16,6 +16,7 @@
 - Every pair outcome has a reason. A failure after a successful schema repair is `parse_failed_after_schema_repair`. An empty proposal is `nothing_to_propose`.
 - A reservation is the stage ceiling. Settled usage above that ceiling is `reservation_overshoot`.
 - `additional_supporting_cases` counts cases that quote both endpoints and are not only the cited proposal passage. Eligibility failures use specific reasons (`tier_below_min_cases`, `disputed`, `not_accepted`, `no_anchored_quote`) and do not use `ineligible`.
+- The exp-axial-w1 dry-run relation reviewer follows the prompt without a seed or a call counter. Tier 1 stays `proposed`. Tier 2 is `accepted` only when both endpoints are anchored, and `rejected` otherwise. `relation_review.left_proposed` counts rows the reviewer left proposed, overall and per class. `proposed` is not rewritten to accept or reject, and it is not included in the accepted or rejected counts. `policy_version` stays `0.9.45` because this is a dry-run stub and a reporting field, not a change to eligibility, prompts, or reviewer standards.
 - `policy_version` is `0.9.45`.
 
 ## 0.9.44

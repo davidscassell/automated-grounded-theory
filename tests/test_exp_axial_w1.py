@@ -144,21 +144,23 @@ class _RejectingCoder(FakeAxialCoder):
 
     def relation_review(self, body):
         from automated_grounded_theory.axial import AxialRelationDecision, AxialRelationDecisions
+        from automated_grounded_theory.exp_axial_w1 import relation_review_decision
 
-        disposition = "accepted" if self.mode == "accept" or str(self.mode).startswith("counter_") else "rejected"
-        rationale = (
-            "The cited quote is enough to keep the row in play."
-            if disposition == "accepted"
-            else "The row does not meet the reviewer standard."
-        )
-        return AxialRelationDecisions(relationships=[
-            AxialRelationDecision(
+        decisions = []
+        for row in body.get("relationships") or []:
+            if self.mode == "accept":
+                disposition, rationale = (
+                    "accepted",
+                    "The cited quote is enough to keep the row in play.",
+                )
+            else:
+                disposition, rationale = relation_review_decision(row if isinstance(row, dict) else {})
+            decisions.append(AxialRelationDecision(
                 relationship_id=str(row.get("relationship_id") or ""),
                 disposition=disposition,
                 rationale=rationale,
-            )
-            for row in body.get("relationships") or []
-        ])
+            ))
+        return AxialRelationDecisions(relationships=decisions)
 
     def with_structured_output(self, schema, **kwargs):
         if self.mode in {
@@ -586,12 +588,19 @@ def test_exp_axial_w1_unexamined_single_document_round(tmp_path):
         metrics["overall"]["grounded_assertions"] / 12, 4
     )
     failures = metrics["overall"]["eligibility_failures_by_reason"]
-    assert failures["reviewer_rejected"] == 12
+    assert metrics["overall"]["reviewer_rejected"] == 0
+    assert "reviewer_rejected" not in failures
+    assert report["relation_review"]["left_proposed"] == metrics["overall"]["left_proposed"]
+    assert metrics["overall"]["left_proposed"] == sum(
+        1 for row in reviewed if row.get("reviewer_disposition") == "proposed"
+    )
+    assert metrics["overall"]["reviewer_accepted"] + metrics["overall"]["reviewer_rejected"] == 0
     assert "ineligible" not in failures
     assert "accepted" not in failures
     assert "tier_below_min_cases" in failures
     assert "not_accepted" in failures
-    assert metrics["overall"]["counterexample_relevance"] is None
+    assert metrics["overall"]["counterexample_calls"] == 12
+    assert metrics["overall"]["counterexample_relevance"] == 1.0
     assert metrics["overall"]["elapsed_seconds"] is not None
     assert metrics["by_class"][CLASS_SAME]["supporting_cases"] is not None
     assert metrics["by_class"][CLASS_LEXICAL]["additional_supporting_cases"] is not None
@@ -1864,3 +1873,107 @@ def test_real_chatxai_schema_errors_are_repaired_and_ledgered():
 
     for name, (content, finish) in cases.items():
         asyncio.run(_one(name, content, finish))
+
+
+def _anchored(*names: str) -> list[dict]:
+    return [{"endpoint": name, "anchored": True, "quote": "quote", "reason": ""} for name in names]
+
+
+def test_dry_run_review_leaves_tier_1_proposed_and_counts_it():
+    """Proposed is not accepted and not rejected. Dropping or remapping it fails this test."""
+    import importlib.util
+
+    from automated_grounded_theory.exp_axial_w1 import (
+        CLASS_LEXICAL,
+        CLASS_SAME,
+        _all_prompts,
+        _sha,
+        relation_review_decision,
+        relation_review_left_proposed,
+    )
+
+    spec = importlib.util.spec_from_file_location(
+        "exp_axial_w1_dry_review",
+        Path("scripts/exp_axial_w1_dry_review.py"),
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    tier_1 = {
+        "relationship_id": "t1",
+        "from_id": "a",
+        "to_id": "b",
+        "evidence_tier": 1,
+        "evidence_class": CLASS_SAME,
+        "endpoint_anchoring": _anchored("from", "to"),
+    }
+    both = {
+        "relationship_id": "t2",
+        "from_id": "c",
+        "to_id": "d",
+        "evidence_tier": 2,
+        "evidence_class": CLASS_LEXICAL,
+        "endpoint_anchoring": _anchored("from", "to"),
+    }
+    one = {
+        "relationship_id": "t2-one",
+        "from_id": "e",
+        "to_id": "f",
+        "evidence_tier": 2,
+        "evidence_class": CLASS_LEXICAL,
+        "endpoint_anchoring": _anchored("from"),
+    }
+    first = relation_review_decision(tier_1)
+    assert first == relation_review_decision(dict(tier_1))
+    assert first[0] == "proposed"
+    assert first[1]
+    assert module.review_relationship(tier_1)["disposition"] == "proposed"
+    assert relation_review_decision(both)[0] == "accepted"
+    assert relation_review_decision(one)[0] == "rejected"
+    assert all(relation_review_decision(row)[1] for row in (tier_1, both, one))
+
+    def reviewed(row, disposition):
+        return {
+            **row,
+            "reviewer_decided": True,
+            "reviewer_disposition": disposition,
+            "disposition": "proposed",
+        }
+
+    mixed_rows = [
+        reviewed(tier_1, "proposed"),
+        reviewed(both, "accepted"),
+        reviewed(one, "rejected"),
+    ]
+    mixed_round = [
+        {"from_id": "a", "to_id": "b", "evidence_class": CLASS_SAME},
+        {"from_id": "c", "to_id": "d", "evidence_class": CLASS_LEXICAL},
+        {"from_id": "e", "to_id": "f", "evidence_class": CLASS_LEXICAL},
+    ]
+    counted = relation_review_left_proposed(mixed_rows, mixed_round)
+    assert counted["left_proposed"] == 1
+    assert counted["by_class"][CLASS_SAME]["left_proposed"] == 1
+    assert counted["by_class"][CLASS_LEXICAL]["left_proposed"] == 0
+    accepted = sum(row["reviewer_disposition"] == "accepted" for row in mixed_rows)
+    rejected = sum(row["reviewer_disposition"] == "rejected" for row in mixed_rows)
+    assert accepted == 1
+    assert rejected == 1
+    assert counted["left_proposed"] == 1
+
+    all_proposed = [reviewed({**tier_1, "relationship_id": f"p{i}", "from_id": f"a{i}"}, "proposed") for i in range(3)]
+    all_round = [{"from_id": row["from_id"], "to_id": "b", "evidence_class": CLASS_SAME} for row in all_proposed]
+    assert relation_review_left_proposed(all_proposed, all_round)["left_proposed"] == 3
+
+    none_proposed = [reviewed(both, "accepted"), reviewed(one, "rejected")]
+    none_round = [
+        {"from_id": "c", "to_id": "d", "evidence_class": CLASS_LEXICAL},
+        {"from_id": "e", "to_id": "f", "evidence_class": CLASS_LEXICAL},
+    ]
+    assert relation_review_left_proposed(none_proposed, none_round)["left_proposed"] == 0
+    assert relation_review_left_proposed(
+        [{"disposition": "proposed", "from_id": "a", "to_id": "b"}],
+        [{"from_id": "a", "to_id": "b", "evidence_class": CLASS_SAME}],
+    )["left_proposed"] is None
+
+    frozen = json.loads(Path("tests/fixtures/exp_axial_w1_freeze.json").read_text(encoding="utf-8"))
+    assert _sha(_all_prompts()) == frozen["prompts"]

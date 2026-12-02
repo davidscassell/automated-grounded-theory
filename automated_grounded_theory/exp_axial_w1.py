@@ -977,6 +977,101 @@ def _disposition(row: Mapping[str, Any]) -> str:
     ).strip().casefold()
 
 
+def _reviewer_disposition(row: Mapping[str, Any]) -> str:
+    """The reviewer's own decision. A pre-review disposition is not that decision."""
+    if row.get("reviewer_decided") is not True and not str(row.get("reviewer_disposition") or "").strip():
+        return ""
+    return str(row.get("reviewer_disposition") or "").strip().casefold()
+
+
+def _anchored_endpoint_names(row: Mapping[str, Any]) -> set[str]:
+    names: set[str] = set()
+    for item in row.get("endpoint_anchoring") or []:
+        if isinstance(item, Mapping) and item.get("anchored") is True:
+            name = str(item.get("endpoint") or "").strip()
+            if name:
+                names.add(name)
+    return names
+
+
+def _tier_number(row: Mapping[str, Any]) -> int | None:
+    try:
+        return int(row.get("evidence_tier"))
+    except (TypeError, ValueError):
+        return None
+
+
+def relation_review_decision(row: Mapping[str, Any]) -> tuple[str, str]:
+    """Deterministic dry-run review. It does not depend on a seed or a call counter.
+
+    Tier 1 stays proposed. Tier 2 is accepted only when both endpoints are
+    anchored, and rejected otherwise. The decision is not rewritten later.
+    """
+    tier = _tier_number(row)
+    anchored = _anchored_endpoint_names(row)
+    both = {"from", "to"} <= anchored
+    if tier == 1:
+        return "proposed", "Tier 1 is a hypothesis. It is not accepted."
+    if tier == 2 and both:
+        return (
+            "accepted",
+            "Tier 2 has both endpoints anchored. Accepting it records pattern_supported. It is not a cause.",
+        )
+    if tier == 2:
+        return "rejected", "Tier 2 does not have both endpoints anchored. It is not accepted."
+    if tier == 0:
+        return "rejected", "Tier 0 is category evidence, not a relationship."
+    if tier is None:
+        return "proposed", "The tier is missing. It is not treated as supported or verified."
+    return "proposed", f"Tier {tier} is not verified here. The reviewer does not set verified."
+
+
+def relation_review_left_proposed(
+    relationships: Sequence[Any],
+    round_rows: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Rows the reviewer left proposed, overall and per class.
+
+    The count uses ``reviewer_disposition`` only. A proposal-stage disposition
+    of proposed is not a reviewer decision. No decision leaves the count null.
+    """
+    by_pair: dict[tuple[str, str], str] = {}
+    for row in round_rows or []:
+        if isinstance(row, Mapping):
+            by_pair[_pair_key(row)] = str(row.get("evidence_class") or row.get("band") or "")
+    proposed = {CLASS_SAME: 0, CLASS_LEXICAL: 0}
+    seen = {CLASS_SAME: False, CLASS_LEXICAL: False}
+    other = 0
+    any_decision = False
+    for row in relationships or []:
+        if not isinstance(row, Mapping) or row.get("synthetic"):
+            continue
+        disposition = _reviewer_disposition(row)
+        if not disposition:
+            continue
+        any_decision = True
+        evidence_class = by_pair.get(_pair_key(row), "")
+        if evidence_class not in proposed:
+            if disposition == "proposed":
+                other += 1
+            continue
+        seen[evidence_class] = True
+        if disposition == "proposed":
+            proposed[evidence_class] += 1
+    if not any_decision:
+        return {
+            "left_proposed": None,
+            "by_class": {name: {"left_proposed": None} for name in (CLASS_SAME, CLASS_LEXICAL)},
+        }
+    return {
+        "left_proposed": proposed[CLASS_SAME] + proposed[CLASS_LEXICAL] + other,
+        "by_class": {
+            name: {"left_proposed": proposed[name] if seen[name] else None}
+            for name in (CLASS_SAME, CLASS_LEXICAL)
+        },
+    }
+
+
 def _tier_number(row: Mapping[str, Any]) -> int | None:
     value = row.get("evidence_tier")
     if isinstance(value, bool) or value is None:
@@ -2614,7 +2709,12 @@ def exp_axial_w1(
             sum(class_spend[name]["possible_dollars"] for name in class_spend),
             6,
         )
+    review = relation_review_left_proposed(relationships, chosen)
+    metrics["overall"]["left_proposed"] = review["left_proposed"]
+    for name in (CLASS_SAME, CLASS_LEXICAL):
+        metrics["by_class"][name]["left_proposed"] = review["by_class"][name]["left_proposed"]
     report["metrics"] = metrics
+    report["relation_review"] = review
     report["allowance_accounting"] = experiment_allowance_report(metadata, list(result.prompt_log or []))
     axial_stop = str(metadata.get("axial_stop") or "")
     relation_incomplete = str(metadata.get("relation_review_incomplete") or "")
