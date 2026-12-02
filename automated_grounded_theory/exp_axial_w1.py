@@ -995,8 +995,11 @@ def _anchored_endpoint_names(row: Mapping[str, Any]) -> set[str]:
 
 
 def _tier_number(row: Mapping[str, Any]) -> int | None:
+    value = row.get("evidence_tier")
+    if isinstance(value, bool) or value is None:
+        return None
     try:
-        return int(row.get("evidence_tier"))
+        return int(value)
     except (TypeError, ValueError):
         return None
 
@@ -1070,16 +1073,6 @@ def relation_review_left_proposed(
             for name in (CLASS_SAME, CLASS_LEXICAL)
         },
     }
-
-
-def _tier_number(row: Mapping[str, Any]) -> int | None:
-    value = row.get("evidence_tier")
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def assertion_is_grounded(row: Mapping[str, Any]) -> bool:

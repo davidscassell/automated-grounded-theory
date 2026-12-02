@@ -3,7 +3,9 @@
 
 The choice follows the relation-review prompt and does not depend on a seed
 or a call counter. Tier 1 stays ``proposed``. Tier 2 is ``accepted`` only when
-both endpoints are anchored, and ``rejected`` otherwise. Every decision has a
+both endpoints are anchored, and ``rejected`` otherwise. Tier 0 is rejected.
+Tier 3 and above stay ``proposed``; this stub never sets ``verified``. A
+boolean tier is treated as missing and stays proposed. Every decision has a
 rationale. This does not call a model, and it does not rewrite ``proposed``.
 
 The offline gate stub uses the same ``relation_review_decision`` function.

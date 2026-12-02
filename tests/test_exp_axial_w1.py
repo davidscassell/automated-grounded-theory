@@ -32,6 +32,60 @@ from tests.test_v080 import FakeAxialCoder
 
 
 
+def _tier_probe_proposal(pair: dict):
+    """Proposals that give the dry run one accepted tier-2 row and one rejected tier-2 row.
+
+    The reviewer rule is unchanged. These drafts only supply the quotes the
+    tier rules read.
+    """
+    from automated_grounded_theory.axial import AxialCaseQuote, AxialProposalBatch, AxialRelationshipDraft
+
+    left = str(pair.get("from_id") or "")
+    right = str(pair.get("to_id") or "")
+    ids = {left, right}
+    statement = "These categories come up together for this person."
+    if ids == {"x0", "y0"}:
+        quote_from = "xquartz0 xvelvet0" if left == "x0" else "yquartz0 yvelvet0"
+        quote_to = "yquartz0 yvelvet0" if left == "x0" else "xquartz0 xvelvet0"
+        return AxialProposalBatch(relationships=[AxialRelationshipDraft(
+            from_id=left,
+            to_id=right,
+            statement=statement,
+            passage_id="p-both-a",
+            quote="Both ends here xquartz0 xvelvet0 and yquartz0 yvelvet0 together.",
+            quote_from=quote_from,
+            quote_to=quote_to,
+            case_quotes=[
+                AxialCaseQuote(passage_id=passage_id, quote=quote_from, endpoint="from")
+                for passage_id in ("p-both-a", "p-both-b")
+            ] + [
+                AxialCaseQuote(passage_id=passage_id, quote=quote_to, endpoint="to")
+                for passage_id in ("p-both-a", "p-both-b")
+            ],
+            paradigm_role="context",
+        )])
+    if ids == {"x1", "y1"}:
+        quote_from = "xquartz1 xvelvet1" if left == "x1" else "yquartz1 yvelvet1"
+        other = "yquartz1 yvelvet1" if left == "x1" else "xquartz1 xvelvet1"
+        return AxialProposalBatch(relationships=[AxialRelationshipDraft(
+            from_id=left,
+            to_id=right,
+            statement=statement,
+            passage_id="p-one-a",
+            quote=quote_from,
+            quote_from=quote_from,
+            case_quotes=[
+                AxialCaseQuote(passage_id=passage_id, quote=quote_from, endpoint="from")
+                for passage_id in ("p-one-a", "p-one-b")
+            ] + [
+                AxialCaseQuote(passage_id=passage_id, quote=other, endpoint="to")
+                for passage_id in ("p-one-a", "p-one-b")
+            ],
+            paradigm_role="context",
+        )])
+    return None
+
+
 def _code(code_id: str, word_a: str, word_b: str) -> dict:
     return {"code_id": code_id, "code": code_id, "definition": f"{word_a} {word_b}"}
 
@@ -90,6 +144,32 @@ def _corpus():
         "respondent_id": "r-counter",
         "text": "however amber0 basalt0 showed up without the other pole.",
     })
+    # Two witnesses for x0-y0 and two for x1-y1. No segments, so the pair
+    # classes stay as they are. The stub cites these passages.
+    passages.append({
+        "passage_id": "p-both-a",
+        "doc_id": "d-both-a",
+        "respondent_id": "r-both-a",
+        "text": "Both ends here xquartz0 xvelvet0 and yquartz0 yvelvet0 together.",
+    })
+    passages.append({
+        "passage_id": "p-both-b",
+        "doc_id": "d-both-b",
+        "respondent_id": "r-both-b",
+        "text": "Second witness xquartz0 xvelvet0 plus yquartz0 yvelvet0 recorded.",
+    })
+    passages.append({
+        "passage_id": "p-one-a",
+        "doc_id": "d-one-a",
+        "respondent_id": "r-one-a",
+        "text": "One side first xquartz1 xvelvet1 then yquartz1 yvelvet1 later.",
+    })
+    passages.append({
+        "passage_id": "p-one-b",
+        "doc_id": "d-one-b",
+        "respondent_id": "r-one-b",
+        "text": "One side second xquartz1 xvelvet1 then yquartz1 yvelvet1 later.",
+    })
     source = {
         "codebook": list(codebook.values()),
         "passages": passages,
@@ -131,6 +211,9 @@ class _RejectingCoder(FakeAxialCoder):
                     paradigm_role="context",
                 )
             ])
+        probed = _tier_probe_proposal(pair)
+        if probed is not None and not body.get("statement_copy_retry"):
+            return probed
         return AxialProposalBatch(relationships=[
             AxialRelationshipDraft(
                 from_id=str(pair.get("from_id") or ""),
@@ -583,18 +666,23 @@ def test_exp_axial_w1_unexamined_single_document_round(tmp_path):
     assert metrics["overall"]["new_pairs_examined"] == 12
     assert metrics["overall"]["grounded_assertions"] > 0
     assert metrics["overall"]["downstream_eligible"] == 0
-    assert metrics["overall"]["reviewer_accepted"] == 0
+    assert metrics["overall"]["reviewer_accepted"] >= 1
     assert metrics["overall"]["grounded_assertions_per_pair"] == round(
         metrics["overall"]["grounded_assertions"] / 12, 4
     )
     failures = metrics["overall"]["eligibility_failures_by_reason"]
-    assert metrics["overall"]["reviewer_rejected"] == 0
-    assert "reviewer_rejected" not in failures
-    assert report["relation_review"]["left_proposed"] == metrics["overall"]["left_proposed"]
-    assert metrics["overall"]["left_proposed"] == sum(
-        1 for row in reviewed if row.get("reviewer_disposition") == "proposed"
+    dispositions = {row.get("reviewer_disposition") for row in reviewed}
+    assert {"accepted", "rejected", "proposed"} <= dispositions
+    proposed_rows = sum(1 for row in reviewed if row.get("reviewer_disposition") == "proposed")
+    assert report["relation_review"]["left_proposed"] == proposed_rows
+    assert metrics["overall"]["left_proposed"] == proposed_rows
+    assert metrics["overall"]["reviewer_accepted"] == sum(
+        1 for row in reviewed if row.get("reviewer_disposition") == "accepted"
     )
-    assert metrics["overall"]["reviewer_accepted"] + metrics["overall"]["reviewer_rejected"] == 0
+    assert metrics["overall"]["reviewer_rejected"] == sum(
+        1 for row in reviewed if row.get("reviewer_disposition") == "rejected"
+    )
+    assert "reviewer_rejected" not in failures or failures["reviewer_rejected"] == metrics["overall"]["reviewer_rejected"]
     assert "ineligible" not in failures
     assert "accepted" not in failures
     assert "tier_below_min_cases" in failures
@@ -1930,6 +2018,13 @@ def test_dry_run_review_leaves_tier_1_proposed_and_counts_it():
     assert module.review_relationship(tier_1)["disposition"] == "proposed"
     assert relation_review_decision(both)[0] == "accepted"
     assert relation_review_decision(one)[0] == "rejected"
+    assert relation_review_decision({"evidence_tier": 0, "endpoint_anchoring": _anchored("from", "to")})[0] == "rejected"
+    assert relation_review_decision({"evidence_tier": 3, "endpoint_anchoring": _anchored("from", "to")}) == (
+        "proposed",
+        "Tier 3 is not verified here. The reviewer does not set verified.",
+    )
+    assert relation_review_decision({"evidence_tier": 4, "endpoint_anchoring": _anchored("from", "to")})[0] == "proposed"
+    assert "missing" in relation_review_decision({"evidence_tier": True})[1]
     assert all(relation_review_decision(row)[1] for row in (tier_1, both, one))
 
     def reviewed(row, disposition):
