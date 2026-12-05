@@ -25,7 +25,13 @@ from automated_grounded_theory.axial import (
     _KIND_PROMPTS,
     axial_code,
 )
-from automated_grounded_theory.backends import chat_model_settings, describe_model
+from automated_grounded_theory.backends import (
+    chat_model_settings,
+    describe_model,
+    experiment_stream_idle_timeout,
+    experiment_stream_total_timeout,
+    experiment_streaming,
+)
 from automated_grounded_theory.batching import estimate_tokens
 from automated_grounded_theory.evaluation_plan import INPUT_USD_PER_MILLION, OUTPUT_USD_PER_MILLION
 from automated_grounded_theory.records import POLICY_VERSION
@@ -61,6 +67,10 @@ LEXICAL_ELIGIBILITY_STATEMENT = (
 EXPERIMENT_MODEL_NAME = "grok-4.20-0309-non-reasoning"
 # Frozen client timeout. The package default for other graphs stays 120.
 EXPERIMENT_REQUEST_TIMEOUT = 300.0
+# Elapsed ceiling for one streamed call when the caller does not pass one.
+# It is used only when it is greater than the idle gap. A client timeout of
+# 900 or more has to pass a greater ceiling; the run refuses to start otherwise.
+EXPERIMENT_STREAM_TOTAL_TIMEOUT = 900.0
 DEFAULT_REQUEST_TIMEOUT = EXPERIMENT_REQUEST_TIMEOUT
 FROZEN_TOKEN_PRICES = {
     "input_usd_per_million": INPUT_USD_PER_MILLION,
@@ -292,19 +302,323 @@ def configured_timeout(model: Any, requested: float | None) -> float | None:
     return float(requested)
 
 
+def resolved_stream_ceiling(idle: float, stream_total_timeout_seconds: float | None) -> float:
+    """Elapsed ceiling for one streamed call. It is always above the idle gap.
+
+    An omitted ceiling is ``EXPERIMENT_STREAM_TOTAL_TIMEOUT``, read here. When
+    that is not greater than ``idle``, including a client timeout of 900 or
+    more, the run refuses to start. An explicit ceiling has the same rule.
+    The fingerprint then records this resolved value.
+    """
+    if stream_total_timeout_seconds is None:
+        total = float(EXPERIMENT_STREAM_TOTAL_TIMEOUT)
+    else:
+        total = float(stream_total_timeout_seconds)
+    if idle > 0 and total <= idle:
+        raise AxialError(
+            "stream_total_timeout_seconds must be greater than the client timeout. "
+            f"The omitted ceiling is {float(EXPERIMENT_STREAM_TOTAL_TIMEOUT):g} seconds. "
+            "The client timeout is the idle gap between chunks, including the wait "
+            "for response headers. Pass a ceiling greater than that gap."
+        )
+    return total
+
+
 def build_experiment_model(
     name: str = EXPERIMENT_MODEL_NAME,
     *,
     timeout: float = EXPERIMENT_REQUEST_TIMEOUT,
     api_key: str = "offline-no-call",
+    stream: bool = False,
+    stream_total_timeout_seconds: float | None = None,
 ) -> Any:
-    """A real ChatXAI client configured offline. This does not call the API."""
+    """A real ChatXAI client configured offline. This does not call the API.
+
+    ``stream`` defaults to false. The default client and its fingerprint stay
+    the non-streaming client. ``timeout`` is the client timeout. On a streamed
+    client it is the idle gap. An omitted ``stream_total_timeout_seconds`` is
+    900 seconds, and that ceiling must be greater than the idle gap.
+    """
     from langchain_xai import ChatXAI
 
     model = ChatXAI(model=name, api_key=api_key, max_retries=2, timeout=float(timeout))
     force_sdk_max_retries(model, timeout=float(timeout))
     apply_experiment_sampling(model, seed=DEFAULT_SEED)
+    if stream:
+        total = resolved_stream_ceiling(float(timeout), stream_total_timeout_seconds)
+        apply_experiment_stream(model, True, idle_timeout=float(timeout), total_timeout=total)
+    else:
+        apply_experiment_stream(model, False)
     return model
+
+
+class _StreamingStructuredRunnable:
+    """Stream one completion, then return the same shape structured output uses.
+
+    The HTTP call is ``stream=true`` with ``stream_options.include_usage``.
+    Chunks are assembled into one message. Parsing, repair, and the ledger
+    stay on the existing path. The client timeout is the idle gap between
+    chunks. The elapsed cap is ``stream_total_timeout_seconds``, enforced by
+    the caller's wall deadline, not by this idle gap.
+    """
+
+    def __init__(self, model: Any, schema: Any, include_raw: bool, method: str, strict: Any) -> None:
+        self.model = model
+        self.schema = schema
+        self.include_raw = include_raw
+        self.method = method
+        self.strict = strict
+
+    async def ainvoke(self, messages: Any, config: Any = None, **kwargs: Any) -> Any:
+        del config, kwargs
+        message = await _assemble_streamed_message(
+            self.model,
+            messages,
+            schema=self.schema,
+            method=self.method,
+            strict=self.strict,
+        )
+        parsed, error = _parse_assembled(message, self.schema)
+        if error is not None:
+            # Raising keeps the limiter from caching a parse failure as a hit.
+            # The existing schema-output path then settles this response and repairs it.
+            raise _stream_parse_error(message, error)
+        if self.include_raw:
+            return {"raw": message, "parsed": parsed, "parsing_error": None}
+        return parsed
+
+    def invoke(self, messages: Any, config: Any = None, **kwargs: Any) -> Any:
+        del config, kwargs
+        raise AxialError("exp-axial-w1 streaming is async. The call was not sent.")
+
+
+def _stream_parse_error(message: Any, error: BaseException) -> json.JSONDecodeError:
+    """A finished stream whose text is not the schema. Usage stays on the error."""
+    text = str(getattr(message, "content", "") or "")
+    usage = getattr(message, "usage_metadata", None) or {}
+    exc = json.JSONDecodeError(str(error), text, 0)
+    prompt = int(usage.get("input_tokens") or 0)
+    completion = int(usage.get("output_tokens") or 0)
+    total = int(usage.get("total_tokens") or 0) or prompt + completion
+
+    class _Usage:
+        prompt_tokens = prompt
+        completion_tokens = completion
+        total_tokens = total
+
+    class _Choice:
+        class message:  # noqa: N801
+            content = text
+
+    class _Completion:
+        usage = _Usage()
+        choices = [_Choice()]
+
+    exc.completion = _Completion()
+    exc._agt_keep_completion_usage = True
+    return exc
+
+
+def _parse_assembled(message: Any, schema: Any) -> tuple[Any, BaseException | None]:
+    from automated_grounded_theory.async_support import _model_from_text, _raw_text
+
+    try:
+        return _model_from_text(_raw_text(message), schema), None
+    except ValueError as exc:
+        return None, exc
+
+
+def _response_format_for(schema: Any, method: str, strict: Any) -> dict[str, Any] | None:
+    """The response format the non-streaming client sends for this schema.
+
+    ``chat.completions.create(stream=True)`` cannot take a Pydantic class.
+    ``type_to_response_format_param`` is the converter that client uses, so
+    the streamed schema text is the same text.
+    """
+    if method == "json_mode":
+        return {"type": "json_object"}
+    if method != "json_schema" or schema is None:
+        return None
+    from openai.lib._parsing._completions import type_to_response_format_param
+
+    del strict
+    return dict(type_to_response_format_param(schema))
+
+
+def _async_completions(model: Any) -> Any:
+    client = getattr(model, "root_async_client", None)
+    if client is None:
+        client = getattr(model, "async_client", None)
+    if client is None:
+        raise AxialError("exp-axial-w1 streaming needs the model's async client.")
+    return client.chat.completions
+
+
+def _chunk_text(chunk: Any) -> str:
+    choices = getattr(chunk, "choices", None) or []
+    if not choices:
+        return ""
+    delta = getattr(choices[0], "delta", None)
+    content = getattr(delta, "content", None)
+    if isinstance(content, str):
+        return content
+    return ""
+
+
+def _chunk_finished(chunk: Any) -> bool:
+    choices = getattr(chunk, "choices", None) or []
+    if not choices:
+        return False
+    return bool(getattr(choices[0], "finish_reason", None))
+
+
+def _usage_from_chunk(chunk: Any) -> dict[str, int] | None:
+    usage = getattr(chunk, "usage", None)
+    if usage is None:
+        return None
+    if isinstance(usage, Mapping):
+        data = usage
+    else:
+        data = {
+            "prompt_tokens": getattr(usage, "prompt_tokens", None),
+            "completion_tokens": getattr(usage, "completion_tokens", None),
+            "total_tokens": getattr(usage, "total_tokens", None),
+        }
+    if data.get("prompt_tokens") is None and data.get("completion_tokens") is None and data.get("total_tokens") is None:
+        return None
+    prompt = int(data.get("prompt_tokens") or 0)
+    completion = int(data.get("completion_tokens") or 0)
+    total = int(data.get("total_tokens") or 0) or prompt + completion
+    return {
+        "input_tokens": prompt,
+        "output_tokens": completion,
+        "total_tokens": total,
+        "cached_tokens": 0,
+    }
+
+
+async def _assemble_streamed_message(
+    model: Any,
+    messages: Any,
+    *,
+    schema: Any,
+    method: str,
+    strict: Any,
+) -> Any:
+    """Read SSE until the choice finishes. A dropped stream is a transport error."""
+    import asyncio
+
+    from langchain_core.messages import AIMessage
+
+    response_format = _response_format_for(schema, method, strict)
+    extra: dict[str, Any] = {"stream": True, "stream_options": {"include_usage": True}}
+    if response_format is not None:
+        extra["response_format"] = response_format
+    payload = model._get_request_payload(messages, **extra)
+    payload["stream"] = True
+    payload["stream_options"] = {"include_usage": True}
+    # The SDK timeout is the idle gap: a silence before the response headers,
+    # or between chunks, fails at this value. It is not the elapsed ceiling.
+    # The wall deadline remains the total, and the socket backstop stays
+    # slightly past that ceiling for a call the deadline has already abandoned.
+    idle = experiment_stream_idle_timeout(model)
+    if idle is None:
+        found = configured_timeout(model, None)
+        idle = float(found) if isinstance(found, (int, float)) and not isinstance(found, bool) and float(found) > 0 else None
+    create_kwargs = dict(payload)
+    if idle is not None and idle > 0:
+        create_kwargs["timeout"] = idle
+    stream = None
+    try:
+        stream = await _async_completions(model).create(**create_kwargs)
+    except Exception as exc:
+        if provider_failure_reason(exc) is None and not isinstance(exc, (TimeoutError, ConnectionError)):
+            raise ConnectionError("The stream did not open.") from exc
+        raise
+    parts: list[str] = []
+    usage: dict[str, int] | None = None
+    finished = False
+    iterator = stream.__aiter__()
+    try:
+        while True:
+            try:
+                if idle is None:
+                    chunk = await iterator.__anext__()
+                else:
+                    chunk = await asyncio.wait_for(iterator.__anext__(), idle)
+            except StopAsyncIteration:
+                break
+            except TimeoutError as exc:
+                raise TimeoutError("The stream went idle before the choice finished.") from exc
+            except Exception as exc:
+                if provider_failure_reason(exc) is None and not isinstance(exc, (TimeoutError, ConnectionError)):
+                    raise ConnectionError("The stream disconnected.") from exc
+                raise
+            piece = _chunk_text(chunk)
+            if piece:
+                parts.append(piece)
+            found = _usage_from_chunk(chunk)
+            if found is not None:
+                usage = found
+            if _chunk_finished(chunk):
+                finished = True
+    finally:
+        closer = getattr(stream, "close", None) if stream is not None else None
+        if closer is not None:
+            result = closer()
+            if hasattr(result, "__await__"):
+                await result
+    if not finished:
+        raise ConnectionError("The stream ended before the choice finished.")
+    if usage is None:
+        return AIMessage(content="".join(parts))
+    return AIMessage(content="".join(parts), usage_metadata=usage)
+
+
+def apply_experiment_stream(
+    model: Any,
+    enabled: bool = False,
+    *,
+    idle_timeout: float | None = None,
+    total_timeout: float | None = None,
+) -> None:
+    """Turn streaming on or off. Off leaves the model's call path unchanged.
+
+    On replaces ``with_structured_output`` with a runner that streams, assembles
+    one message, and returns it for the existing parser. ``idle_timeout`` is
+    the gap between chunks. ``total_timeout`` is the elapsed ceiling the wall
+    deadline must use. ``max_retries`` is not changed here.
+    """
+    from automated_grounded_theory.backends import note_experiment_stream
+
+    if model is None or isinstance(model, str):
+        return
+    note_experiment_stream(
+        model,
+        bool(enabled),
+        idle_timeout=idle_timeout,
+        total_timeout=total_timeout,
+    )
+    original = getattr(model, "_agt_structured_output", None)
+    if not enabled:
+        if original is not None:
+            object.__setattr__(model, "with_structured_output", original)
+        return
+    if original is None:
+        original = model.with_structured_output
+        object.__setattr__(model, "_agt_structured_output", original)
+
+    def with_structured_output(*args: Any, **kwargs: Any) -> Any:
+        schema = args[0] if args else kwargs.get("schema")
+        return _StreamingStructuredRunnable(
+            model,
+            schema,
+            bool(kwargs.get("include_raw")),
+            str(kwargs.get("method") or "json_schema"),
+            kwargs.get("strict"),
+        )
+
+    object.__setattr__(model, "with_structured_output", with_structured_output)
 
 
 def apply_experiment_sampling(model: Any, *, seed: int = DEFAULT_SEED) -> dict[str, Any]:
@@ -361,7 +675,7 @@ def experiment_model_config(model: Any, *, timeout: float | None, seed: int = DE
             retries = int(current)
         except (TypeError, ValueError):
             retries = current
-    return {
+    config = {
         "model": described,
         "settings": settings,
         "sdk_max_retries": retries,
@@ -373,6 +687,16 @@ def experiment_model_config(model: Any, *, timeout: float | None, seed: int = DE
             "output_usd_per_million": FROZEN_TOKEN_PRICES["output_usd_per_million"],
         },
     }
+    if experiment_streaming(model):
+        config["stream"] = True
+        config["stream_options"] = {"include_usage": True}
+        # Record only a ceiling this model already resolved. Filling 900 in
+        # here would let a model fingerprinted without a ceiling match a run
+        # that applied the default.
+        total = experiment_stream_total_timeout(model)
+        if total is not None:
+            config["stream_total_timeout_seconds"] = total
+    return config
 
 
 def startup_fingerprint(
@@ -2504,21 +2828,42 @@ def exp_axial_w1(
     token_prices: Mapping[str, Any] | None = None,
     seed: int = DEFAULT_SEED,
     commit: str | None = None,
+    stream: bool = False,
+    stream_total_timeout_seconds: float | None = None,
+    request_timeout: float | None = None,
     **axial_kwargs: Any,
 ) -> dict[str, Any]:
     """Run the experiment offline against the caller's model.
 
     The default axial entry point is not this function. Focused coding is not
-    called. A fingerprint mismatch raises before a model call.
+    called. A fingerprint mismatch raises before a model call. ``stream``
+    defaults to false. Turning it on changes the model fingerprint.
+
+    ``request_timeout`` is the client timeout, read from
+    ``EXPERIMENT_REQUEST_TIMEOUT`` when omitted. Off stream, it is also the
+    elapsed limit. On stream, it is only the idle gap between chunks, including
+    the wait for response headers. An omitted ``stream_total_timeout_seconds``
+    is 900 seconds. The run refuses to start when that ceiling is not greater
+    than the idle gap.
     """
     if int(axial_kwargs.get("pattern_min_cases", PATTERN_MIN_CASES) or PATTERN_MIN_CASES) != PATTERN_MIN_CASES:
         raise AxialError("exp-axial-w1 does not change pattern_min_cases.")
     if bool(axial_kwargs.get("one_document_one_respondent", False)):
         raise AxialError("exp-axial-w1 keeps one_document_one_respondent off.")
-    sdk_max_retries = force_sdk_max_retries(model, timeout=EXPERIMENT_REQUEST_TIMEOUT)
+    # Read the constant here. A default argument would capture 300 at import,
+    # and a caller that patches EXPERIMENT_REQUEST_TIMEOUT would still get 300.
+    idle = float(EXPERIMENT_REQUEST_TIMEOUT if request_timeout is None else request_timeout)
+    streaming = bool(stream) or experiment_streaming(model)
+    if streaming:
+        total = resolved_stream_ceiling(idle, stream_total_timeout_seconds)
+        apply_experiment_stream(model, True, idle_timeout=idle, total_timeout=total)
+        axial_kwargs["axial_request_timeout"] = total
+    else:
+        apply_experiment_stream(model, False)
+        axial_kwargs["axial_request_timeout"] = idle
+    sdk_max_retries = force_sdk_max_retries(model, timeout=idle)
     sampling = apply_experiment_sampling(model, seed=int(seed))
-    axial_kwargs["axial_request_timeout"] = EXPERIMENT_REQUEST_TIMEOUT
-    run_timeout = configured_timeout(model, EXPERIMENT_REQUEST_TIMEOUT)
+    run_timeout = configured_timeout(model, idle)
     current = startup_fingerprint(source, model, commit=commit, timeout=run_timeout, seed=int(seed))
     mismatched = fingerprint_differences(frozen_fingerprints, current)
     if mismatched:
