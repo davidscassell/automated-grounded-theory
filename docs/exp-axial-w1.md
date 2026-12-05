@@ -36,7 +36,7 @@ Core selection is disabled for this experiment. The report records `status` `not
 
 ## Pair coverage
 
-Every selected pair has one terminal status and a reason: `attempted`, `successfully_examined`, `empty_response` (`nothing_to_propose`), `failed` (`parse_failed`, `parse_failed_after_schema_repair`, `schema_repair_allowance_exhausted`, or `provider_error_<code>`), or `budget_blocked` (the guard reason). A pair skipped because the run stopped on a provider error is `provider_stopped` with that error as the reason, not `budget_blocked`. `new_pairs_examined` counts `successfully_examined` only. A pair that returned no relationship used to be omitted from that count, which is why a 12-pair round could be reported as 11 examined. The missing pair now keeps its own status.
+Every selected pair has one terminal status and a reason: `attempted`, `successfully_examined`, `empty_response` (`nothing_to_propose`), `failed` (`parse_failed`, `parse_failed_after_schema_repair`, `schema_repair_allowance_exhausted`, or `provider_error_<code>`), or `budget_blocked` (the guard reason). A pair skipped because the run stopped on a provider error is `provider_stopped` with that error as the reason, not `budget_blocked`. The label uses the live stop, or the stored provider-error history when a resume cleared that stop. It is not replaced with `call_allowance` while the proposal allowance still has a slot. A real `call_allowance`, `kill_guard`, or `hard_cap` stop keeps that reason. `new_pairs_examined` counts `successfully_examined` only. A pair that returned no relationship used to be omitted from that count, which is why a 12-pair round could be reported as 11 examined. The missing pair now keeps its own status.
 
 ## Saturation
 

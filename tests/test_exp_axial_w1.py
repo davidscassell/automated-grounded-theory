@@ -248,7 +248,7 @@ class _RejectingCoder(FakeAxialCoder):
     def with_structured_output(self, schema, **kwargs):
         if self.mode in {
             "provider_500", "provider_429", "provider_502", "provider_503", "provider_400",
-            "provider_timeout", "provider_connection", "provider_at_5", "relation_error",
+            "provider_timeout", "provider_connection", "provider_at_5", "provider_proposal_11", "relation_error",
             "counter_500", "counter_503", "counter_connection",
         }:
             from langchain_core.runnables import RunnableLambda
@@ -267,6 +267,9 @@ class _RejectingCoder(FakeAxialCoder):
                 elif parent.mode == "provider_at_5" and parent.call_count == 5:
                     error = RuntimeError("HTTP 500")
                     error.status_code = 500
+                elif parent.mode == "provider_proposal_11" and name == "AxialProposalBatch" and parent.proposal_calls == 10:
+                    error = RuntimeError("HTTP 503")
+                    error.status_code = 503
                 elif parent.mode in {"counter_500", "counter_503", "counter_connection"} and name == "AxialCounterexampleBatch" and parent.counter_errors == 0:
                     parent.counter_errors += 1
                     if parent.mode == "counter_connection":
@@ -278,7 +281,7 @@ class _RejectingCoder(FakeAxialCoder):
                 elif parent.mode == "relation_error" and name == "AxialRelationDecisions" and parent.relation_errors == 0:
                     parent.relation_errors += 1
                     error = RuntimeError("review blew up")
-                elif parent.mode.startswith("provider_") and parent.mode not in {"provider_at_5", "provider_timeout", "provider_connection"} and parent.call_count == 1:
+                elif parent.mode.startswith("provider_") and parent.mode not in {"provider_at_5", "provider_timeout", "provider_connection", "provider_proposal_11"} and parent.call_count == 1:
                     code = int(parent.mode.rsplit("_", 1)[-1])
                     error = RuntimeError(f"HTTP {code}")
                     error.status_code = code
@@ -866,7 +869,7 @@ def test_an_interrupted_experiment_can_resume(tmp_path):
 def _coverage_holds(outcomes, selected) -> bool:
     if len(outcomes) != len(selected):
         return False
-    allowed = {"attempted", "successfully_examined", "empty_response", "failed", "budget_blocked"}
+    allowed = {"attempted", "successfully_examined", "empty_response", "failed", "budget_blocked", "provider_stopped"}
     keys = set()
     for row in outcomes:
         if row.get("status") not in allowed or not row.get("reason"):
@@ -943,6 +946,54 @@ def test_prompt_log_empty_response_and_repair_failure_are_specific():
     assert {row["status"] for row in never_sent} == {"budget_blocked"}
     assert {row["reason"] for row in never_sent} == {"call_allowance"}
     assert "parse_failed" not in {row["reason"] for row in never_sent}
+    selected = [
+        {"from_id": "a", "to_id": "b", "evidence_class": "same_respondent"},
+        {"from_id": "c", "to_id": "d", "evidence_class": "same_respondent"},
+    ]
+    sent_then_stopped = pair_outcomes(
+        selected,
+        [],
+        [{
+            "kind": "axial_proposal",
+            "status": "error",
+            "reason": "provider_error_503",
+            "pairs": [{"from_id": "a", "to_id": "b"}],
+        }],
+        stop_reason="provider_error_503",
+    )
+    by_pair = {(row["from_id"], row["to_id"]): row for row in sent_then_stopped}
+    assert by_pair[("a", "b")] == {
+        "from_id": "a", "to_id": "b", "evidence_class": "same_respondent",
+        "status": "failed", "reason": "provider_error_503",
+    }
+    assert by_pair[("c", "d")]["status"] == "provider_stopped"
+    assert by_pair[("c", "d")]["reason"] == "provider_error_503"
+    resumed_stop = pair_outcomes(
+        selected,
+        [],
+        [{
+            "kind": "axial_proposal",
+            "status": "error",
+            "reason": "provider_error_503",
+            "pairs": [{"from_id": "a", "to_id": "b"}],
+        }],
+        stop_reason="",
+        provider_stops=[{"reason": "provider_error_503", "stage": "axial_proposal"}],
+    )
+    resumed_by_pair = {(row["from_id"], row["to_id"]): row for row in resumed_stop}
+    assert resumed_by_pair[("c", "d")]["status"] == "provider_stopped"
+    assert resumed_by_pair[("c", "d")]["reason"] == "provider_error_503"
+    assert resumed_by_pair[("c", "d")]["reason"] != "call_allowance"
+    for guard in ("kill_guard", "hard_cap", "call_allowance"):
+        guarded = pair_outcomes(
+            selected,
+            [],
+            [],
+            stop_reason=guard,
+            provider_stops=[{"reason": "provider_error_503", "stage": "axial_proposal"}],
+        )
+        assert {row["status"] for row in guarded} == {"budget_blocked"}
+        assert {row["reason"] for row in guarded} == {guard}
 
 
 def test_grounded_ignores_the_reviewer_and_downstream_eligibility():
@@ -1743,6 +1794,46 @@ def test_mid_run_provider_error_resumes_and_the_kill_guard_counts_possible_spend
     failed_pairs = [row for row in resumed["pair_outcomes"] if row["reason"] == "provider_error_500"]
     assert len(failed_pairs) == 1
     assert failed_pairs[0]["status"] == "failed"
+
+
+def test_a_late_proposal_503_labels_the_unsent_pair_provider_stopped(tmp_path):
+    """Eleven proposal slots used, one pair never sent. That pair is not call_allowance."""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    source, history, frozen = _offline_common(tmp_path)
+    coder = _RejectingCoder(mode="provider_proposal_11")
+    saver = InMemorySaver()
+    thread = "provider-proposal-11"
+    common = dict(
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+        checkpointer=saver,
+        thread_id=thread,
+    )
+    stopped = exp_axial_w1(source, coder, **common)
+    assert stopped["status"] == "incomplete"
+    assert stopped["reason"] == "provider_error_503"
+    proposals = [row for row in stopped["attempt_ledger"] if row.get("stage") == "axial_proposal"]
+    assert len(proposals) == 11
+    assert sum(1 for row in proposals if row.get("status") == "failed") == 1
+    experiment = {row["stage"]: row for row in stopped["allowance_accounting"]["stages"]}
+    assert int(experiment["axial_proposal"]["consumed"]) < int(experiment["axial_proposal"]["reserved"])
+    unsent = [row for row in stopped["pair_outcomes"] if row["status"] == "provider_stopped"]
+    assert len(unsent) == 1
+    assert unsent[0]["reason"] == "provider_error_503"
+    assert not any(
+        row["status"] == "budget_blocked" and row["reason"] == "call_allowance"
+        for row in stopped["pair_outcomes"]
+    )
+    assert any(item.get("reason") == "provider_error_503" and item.get("stage") == "axial_proposal" for item in stopped["provider_error_history"])
+    resumed = exp_axial_w1(source, coder, resuming=True, **common)
+    assert any(item.get("reason") == "provider_error_503" for item in resumed["provider_error_history"])
+    assert any(row["status"] == "failed" and row["reason"] == "provider_error_503" for row in resumed["pair_outcomes"])
+    assert not any(row["reason"] == "call_allowance" for row in resumed["pair_outcomes"])
 
 
 def test_relation_review_error_is_resumed_and_not_reported_complete(tmp_path):

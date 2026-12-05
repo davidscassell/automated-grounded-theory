@@ -2041,6 +2041,29 @@ def _pair_status_rank(status: str) -> int:
     }.get(status, 0)
 
 
+def _provider_stop_reason(stop_reason: str, provider_stops: Sequence[Any] | None) -> str:
+    """The provider error that skipped a pair, including one a resume cleared.
+
+    The live stop wins. Otherwise the newest proposal-stage history entry is
+    used, then any other stored provider error. An empty result means no
+    provider stop was recorded.
+    """
+    if str(stop_reason).startswith("provider_error"):
+        return str(stop_reason)
+    fallback = ""
+    for item in reversed(list(provider_stops or [])):
+        if not isinstance(item, Mapping):
+            continue
+        reason = str(item.get("reason") or "")
+        if not reason.startswith("provider_error"):
+            continue
+        stage = str(item.get("stage") or "")
+        if stage in {"", "axial_proposal", "coding", "schema_repair"}:
+            return reason
+        fallback = fallback or reason
+    return fallback
+
+
 def pair_outcomes(
     round_rows: Sequence[Mapping[str, Any]],
     relationships: Sequence[Any],
@@ -2049,6 +2072,7 @@ def pair_outcomes(
     reuse_ledger: Sequence[Any] | None = None,
     pair_terminal_status: Mapping[str, Any] | None = None,
     stop_reason: str = "",
+    provider_stops: Sequence[Any] | None = None,
 ) -> list[dict[str, Any]]:
     """One terminal status for every selected pair.
 
@@ -2151,16 +2175,21 @@ def pair_outcomes(
         key = _pair_key(row)
         if key in classes:
             put(key, "successfully_examined", reasons.get(key) if reasons.get(key) == "reused" else "relationship_recorded")
+    # A provider stop is applied before the allowance default. A resume clears
+    # the live stop and leaves the error in history; that history is the reason.
+    # An explicit budget stop keeps its own reason.
+    provider_reason = "" if stop_reason in budget_reasons else _provider_stop_reason(stop_reason, provider_stops)
+    if provider_reason:
+        for key in order:
+            if key not in status:
+                put(key, "provider_stopped", provider_reason)
     if stop_reason in budget_reasons or any(value == "budget_blocked" for value in status.values()):
         for key in order:
             if key not in status:
-                put(key, "budget_blocked", stop_reason or "budget_blocked")
+                put(key, "budget_blocked", stop_reason if stop_reason in budget_reasons else "budget_blocked")
     for key in order:
         if key not in status:
-            if str(stop_reason).startswith("provider_error"):
-                put(key, "provider_stopped", stop_reason)
-            else:
-                put(key, "budget_blocked", stop_reason if stop_reason in budget_reasons else "call_allowance")
+            put(key, "budget_blocked", stop_reason if stop_reason in budget_reasons else "call_allowance")
     for key in order:
         if status.get(key) == "failed" and key in repair_validated and reasons.get(key) == "parse_failed":
             reasons[key] = "parse_failed_after_schema_repair"
@@ -2634,6 +2663,7 @@ def exp_axial_w1(
         reuse_ledger=list(metadata.get("exp_axial_w1_reuse_ledger") or []),
         pair_terminal_status=metadata.get("pair_terminal_status") if isinstance(metadata.get("pair_terminal_status"), Mapping) else {},
         stop_reason=str(metadata.get("axial_stop") or metadata.get("decision_stop") or ""),
+        provider_stops=[item for item in (metadata.get("provider_error_history") or []) if isinstance(item, dict)],
     )
     metrics = build_metrics(
         round_rows=chosen,
