@@ -405,6 +405,30 @@ def record_model_determinism(
     }
 
 
+_EXPERIMENT_STREAM: dict[int, bool] = {}
+
+
+def note_experiment_stream(model: Any, enabled: bool) -> None:
+    """Remember whether this experiment client should stream.
+
+    The default is off. A model that is not registered stays off, so its
+    settings stay the ones ``chat_model_settings`` already recorded.
+    """
+    if model is None or isinstance(model, str):
+        return
+    if enabled:
+        _EXPERIMENT_STREAM[id(model)] = True
+    else:
+        _EXPERIMENT_STREAM.pop(id(model), None)
+
+
+def experiment_streaming(model: Any) -> bool:
+    """True only when this instance was explicitly set to stream."""
+    if model is None or isinstance(model, str):
+        return False
+    return _EXPERIMENT_STREAM.get(id(model)) is True
+
+
 def chat_model_settings(model: BaseChatModel | str | None) -> dict[str, Any]:
     """Non-secret settings from the chat model that will actually run.
 
@@ -435,6 +459,9 @@ def chat_model_settings(model: BaseChatModel | str | None) -> dict[str, Any]:
     kwargs = _declared_setting(model, "model_kwargs")
     if isinstance(kwargs, dict) and kwargs:
         settings["model_kwargs"] = redact(kwargs)
+    if experiment_streaming(model):
+        settings["stream"] = True
+        settings["stream_options"] = {"include_usage": True}
     return settings
 
 
