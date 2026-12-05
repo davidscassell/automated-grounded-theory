@@ -2009,6 +2009,7 @@ def _close_without_calls(report: dict[str, Any], *, status: str, reason: str) ->
     report["round"] = []
     report["core"] = _core_record()
     report["saturation"] = {"status": "not_applicable", "reason": reason, "calls": 0}
+    report["saturation_review"] = {"assessment": None, "rationale": None}
     report["pair_outcomes"] = []
     report["new_spend"] = {
         "calls": 0,
@@ -2205,6 +2206,42 @@ def _counterexample_calls_by_class(
     return counts
 
 
+def _optional_text(value: Any) -> str | None:
+    """A returned string, or null. An empty string is not a value."""
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def persist_saturation_review(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Copy the saturation assessment and rationale onto metadata.
+
+    ``model_saturation`` is the live record and is not what a stored report
+    keeps. This copy is. A later report reads it when the live record is
+    absent. A missing assessment or rationale stays null.
+    """
+    model = metadata.get("model_saturation") if isinstance(metadata.get("model_saturation"), Mapping) else None
+    existing = metadata.get("exp_saturation_review") if isinstance(metadata.get("exp_saturation_review"), Mapping) else None
+    source = model if model is not None else existing
+    record = {
+        "assessment": None if source is None else _optional_text(source.get("assessment")),
+        "rationale": None if source is None else _optional_text(source.get("rationale")),
+    }
+    metadata["exp_saturation_review"] = record
+    return record
+
+
+def _saved_saturation(metadata: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The live saturation record, or the copy stored for a later report."""
+    model = metadata.get("model_saturation")
+    if isinstance(model, Mapping):
+        return model
+    saved = metadata.get("exp_saturation_review")
+    if isinstance(saved, Mapping):
+        return saved
+    return None
+
+
 def saturation_record(
     metadata: Mapping[str, Any],
     ledger: Sequence[Mapping[str, Any]],
@@ -2217,11 +2254,14 @@ def saturation_record(
     blocked = [row for row in rows if str(row.get("status") or "") == "budget_blocked"]
     dispatched = [row for row in rows if str(row.get("status") or "") in DISPATCHED_ATTEMPT]
     human = metadata.get("researcher_saturation") if isinstance(metadata.get("researcher_saturation"), Mapping) else None
-    model = metadata.get("model_saturation") if isinstance(metadata.get("model_saturation"), Mapping) else None
-    if dispatched or model:
+    source = _saved_saturation(metadata)
+    assessment = None if source is None else _optional_text(source.get("assessment"))
+    rationale = None if source is None else _optional_text(source.get("rationale"))
+    live_model = isinstance(metadata.get("model_saturation"), Mapping)
+    if dispatched or live_model or assessment is not None or rationale is not None:
         return {
             "status": "executed",
-            "reason": str((model or {}).get("assessment") or ""),
+            "reason": assessment,
             "calls": len(dispatched),
             "actor": "llm",
         }
@@ -2638,6 +2678,10 @@ def exp_axial_w1(
         row for row in ledger
         if str(row.get("status") or "") == "budget_blocked" and str(row.get("stage") or "") != "axial_proposal"
     ]
+    if isinstance(metadata, dict):
+        saturation_review = persist_saturation_review(metadata)
+    else:
+        saturation_review = {"assessment": None, "rationale": None}
     report.update({
         "status": (
             "interrupted" if result.interrupted
@@ -2662,6 +2706,7 @@ def exp_axial_w1(
         "metrics": metrics,
         "counterexamples": overall_detail,
         "core": _core_record(),
+        "saturation_review": saturation_review,
         "saturation": saturation_record(
             metadata,
             ledger,

@@ -40,7 +40,7 @@ Every selected pair has one terminal status and a reason: `attempted`, `successf
 
 ## Saturation
 
-The planned saturation review is executed, or the report says it was `not_applicable` or `blocked` and gives the reason. A missing saturation record is not a completed review.
+The planned saturation review is executed, or the report says it was `not_applicable` or `blocked` and gives the reason. A missing saturation record is not a completed review. The assessment and the rationale are stored on the experiment report and on metadata as `exp_saturation_review`. A later report rebuilds `saturation.reason` from that copy. A missing assessment or rationale stays null.
 
 ## Metrics
 
