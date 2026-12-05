@@ -2017,6 +2017,92 @@ def test_fixture_dry_run_pins_accepted_rejected_and_proposed(tmp_path):
     assert sum(1 for row in reviewed if row.get("reviewer_disposition") == "rejected") == 1
 
 
+def test_dry_run_rejects_a_tier_0_row_end_to_end(tmp_path):
+    """A drawn pair with one ungrounded endpoint is tier 0 and is rejected.
+
+    The freeze file and its pinned counts stay as they are. This source only
+    replaces one drawn code's segment quote with text that is not in a passage.
+    """
+    from automated_grounded_theory.exp_axial_w1 import (
+        EXPERIMENT_REQUEST_TIMEOUT,
+        _all_prompts,
+        _sha,
+        apply_experiment_sampling,
+        configured_timeout,
+        force_sdk_max_retries,
+        startup_fingerprint,
+    )
+
+    source, _quotes = _corpus()
+    raised = source["raised_code_ids"]
+    evidence = classify_pair_evidence(raised, source["passages"], source["segments"], _book(source))
+    scope = reduce_scope(core_candidates=len(raised))["reduced_scope"]
+    direct = select_unexamined_draw(
+        evidence,
+        [],
+        seed=4401,
+        same_count=scope["same_respondent"],
+        lexical_count=scope["lexical_cross_case"],
+    )
+    assert direct["status"] == "selected"
+    same_rows = [row for row in direct["round"] if row.get("evidence_class") == CLASS_SAME]
+    assert same_rows
+    dropped = str(same_rows[0]["from_id"])
+    derived = json.loads(json.dumps(source))
+    changed = 0
+    for segment in derived["segments"]:
+        if str(segment.get("code_id") or "") == dropped:
+            segment["quote"] = "zzzz-ungrounded-not-in-any-passage"
+            changed += 1
+    assert changed == 1
+    history = tmp_path / "examined-history.json"
+    _history(history, [], [])
+    coder = _RejectingCoder()
+    force_sdk_max_retries(coder, timeout=EXPERIMENT_REQUEST_TIMEOUT)
+    apply_experiment_sampling(coder, seed=4401)
+    frozen = startup_fingerprint(
+        derived,
+        coder,
+        commit="offline-fixture",
+        timeout=configured_timeout(coder, EXPERIMENT_REQUEST_TIMEOUT),
+        seed=4401,
+    )
+    assert frozen["prompts"] == "ac9887392bccb872bbf0847539295c6b5660b6e48ce4f8755a0d4155caf153ed"
+    assert _sha(_all_prompts()) == frozen["prompts"]
+    original = json.loads(Path("tests/fixtures/exp_axial_w1_freeze.json").read_text(encoding="utf-8"))
+    assert frozen["export_manifest"] != original["export_manifest"]
+    assert frozen["eligibility_rules"] == original["eligibility_rules"]
+    report = exp_axial_w1(
+        derived,
+        coder,
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+    )
+    assert report["status"] == "completed"
+    reviewed = [row for row in report["result"].relationships if not row.get("synthetic")]
+    tier0 = [
+        row for row in reviewed
+        if row.get("evidence_tier") == 0
+        and dropped in {str(row.get("from_id") or ""), str(row.get("to_id") or "")}
+    ]
+    assert tier0
+    assert all(row.get("reviewer_disposition") == "rejected" for row in tier0)
+    rationales = [
+        str(item.get("rationale") or "")
+        for row in tier0
+        for item in (row.get("review_history") or [])
+        if isinstance(item, dict)
+    ]
+    assert rationales
+    assert all("category evidence" in text for text in rationales)
+    assert any(row.get("reviewer_disposition") == "proposed" for row in reviewed)
+    assert any(row.get("evidence_tier") == 1 for row in reviewed)
+
+
 def test_dry_run_review_leaves_tier_1_proposed_and_counts_it():
     """Proposed is not accepted and not rejected. Dropping or remapping it fails this test."""
     import importlib.util
@@ -2076,6 +2162,9 @@ def test_dry_run_review_leaves_tier_1_proposed_and_counts_it():
     assert relation_review_decision({"evidence_tier": 4, "endpoint_anchoring": _anchored("from", "to")})[0] == "proposed"
     assert relation_review_decision({"evidence_tier": 5, "endpoint_anchoring": _anchored("from", "to")})[0] == "proposed"
     assert relation_review_decision({"evidence_tier": "nope"})[0] == "proposed"
+    assert relation_review_decision({"evidence_tier": "2.7"})[0] == "proposed"
+    assert relation_review_decision({"evidence_tier": "2", "endpoint_anchoring": _anchored("from", "to")})[0] == "accepted"
+    assert relation_review_decision({"evidence_tier": 2.7, "endpoint_anchoring": _anchored("from", "to")})[0] == "accepted"
     assert "missing" in relation_review_decision({"evidence_tier": True})[1]
     assert relation_review_decision({"evidence_tier": True})[0] == "proposed"
     assert "verified" not in {relation_review_decision(row)[0] for row in (

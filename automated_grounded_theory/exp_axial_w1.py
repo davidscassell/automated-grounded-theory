@@ -1011,8 +1011,9 @@ def relation_review_decision(row: Mapping[str, Any]) -> tuple[str, str]:
     both endpoints are anchored, and rejected otherwise. The offline fixture
     gets those two tier-2 rows from the witness passages for ``x0``/``y0`` and
     ``x1``/``y1``. Tier 3 and above stay proposed. This function never returns
-    ``verified``. A boolean tier, a missing tier, or a value that is not an
-    integer is not a tier and stays proposed. The decision is not rewritten later.
+    ``verified``. A boolean, a missing tier, or a value ``int()`` cannot parse
+    stays proposed. A numeric string or a float is converted with ``int()``,
+    so ``"2"`` and ``2.7`` are tier 2. The decision is not rewritten later.
     """
     tier = _tier_number(row)
     anchored = _anchored_endpoint_names(row)
