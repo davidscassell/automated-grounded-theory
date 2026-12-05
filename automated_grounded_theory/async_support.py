@@ -1542,15 +1542,19 @@ def schema_output_failure(exc: BaseException) -> dict[str, Any] | None:
                 usage, text = _usage_from_http_body(current)
             if not text:
                 body_usage, body_text = _usage_from_http_body(exc)
-                if body_text:
-                    text = body_text
-                # A streamed completion can carry usage and an empty body.
-                # Keep that usage. A body that itself reports usage still wins,
-                # which is the non-streaming blank response.
-                body_known = int(body_usage.get("input_tokens") or 0) or int(body_usage.get("output_tokens") or 0)
-                completion_known = int(usage.get("input_tokens") or 0) or int(usage.get("output_tokens") or 0)
-                if body_known or not completion_known:
-                    usage = body_usage
+                keep_completion = bool(
+                    getattr(current, "_agt_keep_completion_usage", False)
+                    or getattr(exc, "_agt_keep_completion_usage", False)
+                )
+                if keep_completion:
+                    if body_text:
+                        text = body_text
+                    body_known = int(body_usage.get("input_tokens") or 0) or int(body_usage.get("output_tokens") or 0)
+                    completion_known = int(usage.get("input_tokens") or 0) or int(usage.get("output_tokens") or 0)
+                    if body_known or not completion_known:
+                        usage = body_usage
+                else:
+                    usage, text = body_usage, body_text
             reason = "length_limit" if name == "LengthFinishReasonError" else "parse_failed"
             return {
                 "raw": _CapturedProviderMessage(text, usage),

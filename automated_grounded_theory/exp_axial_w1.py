@@ -396,6 +396,7 @@ def _stream_parse_error(message: Any, error: BaseException) -> json.JSONDecodeEr
         choices = [_Choice()]
 
     exc.completion = _Completion()
+    exc._agt_keep_completion_usage = True
     return exc
 
 
@@ -497,17 +498,20 @@ async def _assemble_streamed_message(
     payload = model._get_request_payload(messages, **extra)
     payload["stream"] = True
     payload["stream_options"] = {"include_usage": True}
-    # Do not pass the idle timeout into the SDK client. The caller's wall
-    # deadline arms the socket backstop slightly past the total ceiling.
-    # Shrinking that socket to the idle gap would cut a stream that is still
-    # sending. The idle gap is enforced between chunks below.
+    # The SDK timeout is the idle gap: a silence before the response headers,
+    # or between chunks, fails at this value. It is not the elapsed ceiling.
+    # The wall deadline remains the total, and the socket backstop stays
+    # slightly past that ceiling for a call the deadline has already abandoned.
     idle = experiment_stream_idle_timeout(model)
     if idle is None:
         found = configured_timeout(model, None)
         idle = float(found) if isinstance(found, (int, float)) and not isinstance(found, bool) and float(found) > 0 else None
+    create_kwargs = dict(payload)
+    if idle is not None and idle > 0:
+        create_kwargs["timeout"] = idle
     stream = None
     try:
-        stream = await _async_completions(model).create(**payload)
+        stream = await _async_completions(model).create(**create_kwargs)
     except Exception as exc:
         if provider_failure_reason(exc) is None and not isinstance(exc, (TimeoutError, ConnectionError)):
             raise ConnectionError("The stream did not open.") from exc
@@ -2804,7 +2808,7 @@ def exp_axial_w1(
     commit: str | None = None,
     stream: bool = False,
     stream_total_timeout_seconds: float | None = None,
-    request_timeout: float = EXPERIMENT_REQUEST_TIMEOUT,
+    request_timeout: float | None = None,
     **axial_kwargs: Any,
 ) -> dict[str, Any]:
     """Run the experiment offline against the caller's model.
@@ -2821,21 +2825,22 @@ def exp_axial_w1(
         raise AxialError("exp-axial-w1 does not change pattern_min_cases.")
     if bool(axial_kwargs.get("one_document_one_respondent", False)):
         raise AxialError("exp-axial-w1 keeps one_document_one_respondent off.")
-    idle = float(request_timeout)
+    # Read the constant here. A default argument would capture 300 at import,
+    # and a caller that patches EXPERIMENT_REQUEST_TIMEOUT would still get 300.
+    idle = float(EXPERIMENT_REQUEST_TIMEOUT if request_timeout is None else request_timeout)
     streaming = bool(stream) or experiment_streaming(model)
     total: float | None = None
     if streaming:
-        total = (
-            EXPERIMENT_STREAM_TOTAL_TIMEOUT
-            if stream_total_timeout_seconds is None
-            else float(stream_total_timeout_seconds)
-        )
-        if idle > 0 and total <= idle:
-            raise AxialError(
-                "stream_total_timeout_seconds must be greater than the client timeout. "
-                "The client timeout is the idle gap between chunks. "
-                "The total is the elapsed ceiling."
-            )
+        if stream_total_timeout_seconds is None:
+            total = max(float(EXPERIMENT_STREAM_TOTAL_TIMEOUT), idle)
+        else:
+            total = float(stream_total_timeout_seconds)
+            if idle > 0 and total <= idle:
+                raise AxialError(
+                    "stream_total_timeout_seconds must be greater than the client timeout. "
+                    "The client timeout is the idle gap between chunks, including the wait "
+                    "for response headers. The total is the elapsed ceiling."
+                )
         apply_experiment_stream(model, True, idle_timeout=idle, total_timeout=total)
         axial_kwargs["axial_request_timeout"] = total
     else:

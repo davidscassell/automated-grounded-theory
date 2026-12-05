@@ -500,6 +500,121 @@ def test_a_silent_stream_fails_at_the_idle_timeout_inside_exp_axial_w1(tmp_path)
     assert report["reason"] == "provider_error_timeout"
 
 
+def test_request_timeout_is_read_when_the_run_starts(monkeypatch, tmp_path):
+    """A patched EXPERIMENT_REQUEST_TIMEOUT is not stuck at the import-time 300."""
+    import automated_grounded_theory.exp_axial_w1 as exp
+    from tests.test_exp_axial_w1 import _corpus, _history
+
+    monkeypatch.setattr(exp, "EXPERIMENT_REQUEST_TIMEOUT", 1234.0)
+    monkeypatch.setattr(exp, "fingerprint_differences", lambda frozen, current: [])
+    source, _quotes = _corpus()
+    history = tmp_path / "examined-history.json"
+    _history(history, [], [])
+
+    def _check(stream: bool) -> None:
+        captured = {}
+
+        def _stop(source_arg, model, *args, **kwargs):
+            del source_arg, args
+            captured["wall"] = kwargs.get("axial_request_timeout")
+            captured["client"] = exp.transport_timeout(model)
+            captured["during"] = float(model.request_timeout)
+            raise exp.AxialError("stopped before the model call")
+
+        monkeypatch.setattr(exp, "axial_code", _stop)
+        model = ChatXAI(
+            model="grok-4.20-0309-non-reasoning",
+            api_key="dummy",
+            timeout=11,
+            max_retries=0,
+        )
+        assert float(model.request_timeout) == 11
+        assert exp.transport_timeout(model) == 11
+        with pytest.raises(exp.AxialError, match="stopped before the model call"):
+            exp.exp_axial_w1(
+                source,
+                model,
+                history_path=history,
+                frozen_fingerprints={},
+                commit="offline-fixture",
+                stream=stream,
+            )
+        assert captured["wall"] == 1234.0
+        assert captured["client"] == 1234.0
+        assert captured["during"] == 1234.0
+        assert float(model.request_timeout) == 1234.0
+        assert exp.transport_timeout(model) == 1234.0
+
+    _check(False)
+    _check(True)
+
+
+def test_an_explicit_stream_ceiling_must_exceed_the_idle_timeout():
+    import automated_grounded_theory.exp_axial_w1 as exp
+
+    for ceiling in (5.0, 4.0):
+        with pytest.raises(exp.AxialError, match="greater than the client timeout"):
+            exp.exp_axial_w1(
+                {},
+                object(),
+                history_path="unused",
+                frozen_fingerprints={},
+                stream=True,
+                request_timeout=5,
+                stream_total_timeout_seconds=ceiling,
+            )
+
+
+def test_schema_output_failure_keeps_blank_usage_only_for_a_stream():
+    """Empty text with completion usage stays 0/0 unless the stream flag is set.
+
+    Those five exception names are the cases whose usage changed when the
+    blank-completion path applied to every graph. Off stream they stay 0/0.
+    """
+    from automated_grounded_theory.async_support import schema_output_failure
+
+    names = (
+        "LengthFinishReasonError",
+        "ContentFilterFinishReasonError",
+        "ValidationError",
+        "JSONDecodeError",
+        "OutputParserException",
+    )
+
+    def _error(name: str, *, streamed: bool):
+        if name == "JSONDecodeError":
+            exc = json.JSONDecodeError("blank", "", 0)
+        else:
+            exc = type(name, (Exception,), {})("blank")
+
+        class _Usage:
+            prompt_tokens = 20
+            completion_tokens = 8
+            total_tokens = 28
+
+        class _Choice:
+            class message:  # noqa: N801
+                content = ""
+
+        class _Completion:
+            usage = _Usage()
+            choices = [_Choice()]
+
+        exc.completion = _Completion()
+        if streamed:
+            exc._agt_keep_completion_usage = True
+        return exc
+
+    for name in names:
+        plain = schema_output_failure(_error(name, streamed=False))
+        assert plain["raw"].usage_metadata["input_tokens"] == 0
+        assert plain["raw"].usage_metadata["output_tokens"] == 0
+        assert plain["reason"] == ("length_limit" if name == "LengthFinishReasonError" else "parse_failed")
+    streamed = schema_output_failure(_error("JSONDecodeError", streamed=True))
+    assert streamed["raw"].usage_metadata["input_tokens"] == 20
+    assert streamed["raw"].usage_metadata["output_tokens"] == 8
+
+
 def test_a_stream_past_the_total_ceiling_fails_as_a_timeout_inside_exp_axial_w1(tmp_path):
     started = time.perf_counter()
     hits, report = _run_experiment(tmp_path, "ceiling", idle=0.4, total=1.0)
