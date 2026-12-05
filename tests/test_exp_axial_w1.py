@@ -1110,6 +1110,66 @@ def test_a_reservation_is_not_expenditure_and_a_timeout_is_possible_spend():
     assert metadata["exp_possible_dollars"] > metadata["exp_dollars_spent"]
 
 
+def test_stored_saturation_review_rebuilds_the_reason_without_model_saturation():
+    """The live model_saturation object is not what a stored report keeps."""
+    from automated_grounded_theory.exp_axial_w1 import persist_saturation_review, saturation_record
+
+    def rebuild(metadata, ledger):
+        saved = persist_saturation_review(metadata)
+        stored = json.loads(json.dumps({
+            "saturation_review": saved,
+            "attempt_ledger": ledger,
+        }))
+        reloaded = {"exp_saturation_review": stored["saturation_review"]}
+        assert "model_saturation" not in reloaded
+        return saturation_record(reloaded, stored["attempt_ledger"]), stored["saturation_review"]
+
+    returned, saved = rebuild(
+        {
+            "model_saturation": {
+                "assessment": "not_saturated",
+                "rationale": "A later document still adds a code.",
+                "model_judgment": True,
+            }
+        },
+        [{"stage": "axial_saturation_review", "status": "settled"}],
+    )
+    assert saved == {
+        "assessment": "not_saturated",
+        "rationale": "A later document still adds a code.",
+    }
+    assert returned["status"] == "executed"
+    assert returned["reason"] == "not_saturated"
+    assert returned["calls"] == 1
+
+    failed, failed_saved = rebuild(
+        {},
+        [{"stage": "axial_saturation_review", "status": "failed", "reason": "provider_error_500"}],
+    )
+    assert failed_saved == {"assessment": None, "rationale": None}
+    assert failed["status"] == "executed"
+    assert failed["reason"] is None
+    assert failed["calls"] == 1
+
+    blocked, blocked_saved = rebuild(
+        {},
+        [{"stage": "axial_saturation_review", "status": "budget_blocked", "reason": "kill_guard"}],
+    )
+    assert blocked_saved == {"assessment": None, "rationale": None}
+    assert blocked == {"status": "blocked", "reason": "kill_guard", "calls": 0}
+
+    absent, absent_saved = rebuild({}, [])
+    assert absent_saved == {"assessment": None, "rationale": None}
+    assert absent == {"status": "not_applicable", "reason": "saturation_review_did_not_run", "calls": 0}
+
+    blank, blank_saved = rebuild(
+        {"model_saturation": {"assessment": "", "rationale": "   ", "model_judgment": True}},
+        [{"stage": "axial_saturation_review", "status": "settled"}],
+    )
+    assert blank_saved == {"assessment": None, "rationale": None}
+    assert blank["reason"] is None
+
+
 def test_an_empty_examined_universe_is_no_work(tmp_path):
     source, _quotes = _corpus()
     raised = source["raised_code_ids"]
@@ -1979,7 +2039,7 @@ def test_fixture_dry_run_pins_accepted_rejected_and_proposed(tmp_path):
     history = tmp_path / "examined-history.json"
     _history(history, [], [])
     frozen = json.loads(Path("tests/fixtures/exp_axial_w1_freeze.json").read_text(encoding="utf-8"))
-    from automated_grounded_theory.exp_axial_w1 import _all_prompts, _sha
+    from automated_grounded_theory.exp_axial_w1 import _all_prompts, _sha, saturation_record
 
     assert frozen["prompts"] == "ac9887392bccb872bbf0847539295c6b5660b6e48ce4f8755a0d4155caf153ed"
     assert _sha(_all_prompts()) == frozen["prompts"]
@@ -2015,6 +2075,16 @@ def test_fixture_dry_run_pins_accepted_rejected_and_proposed(tmp_path):
     assert sum(1 for row in reviewed if row.get("reviewer_disposition") == "proposed") == 10
     assert sum(1 for row in reviewed if row.get("reviewer_disposition") == "accepted") == 1
     assert sum(1 for row in reviewed if row.get("reviewer_disposition") == "rejected") == 1
+    saved = report["saturation_review"]
+    assert set(saved) == {"assessment", "rationale"}
+    assert report["result"].metadata["exp_saturation_review"] == saved
+    stored = json.loads(json.dumps({"saturation_review": saved, "attempt_ledger": report["attempt_ledger"]}))
+    rebuilt = saturation_record(
+        {"exp_saturation_review": stored["saturation_review"]},
+        stored["attempt_ledger"],
+    )
+    assert rebuilt["reason"] == report["saturation"]["reason"]
+    assert rebuilt["status"] == report["saturation"]["status"]
 
 
 def test_dry_run_rejects_a_tier_0_row_end_to_end(tmp_path):
