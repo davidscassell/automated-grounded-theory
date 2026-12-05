@@ -1461,6 +1461,98 @@ def _record_raw(result: Any, holder: list | None) -> None:
     holder.append(_raw_text(raw))
 
 
+class _CapturedProviderMessage:
+    """A provider message rebuilt from an exception that already consumed the HTTP call."""
+
+    def __init__(self, content: str, usage: Mapping[str, Any] | None) -> None:
+        self.content = content or ""
+        self.usage_metadata = dict(usage or {})
+        self.type = "ai"
+
+
+def _usage_from_completion(completion: Any) -> tuple[dict[str, int], str]:
+    usage_obj = getattr(completion, "usage", None)
+    prompt = int(getattr(usage_obj, "prompt_tokens", 0) or 0)
+    completion_tokens = int(getattr(usage_obj, "completion_tokens", 0) or 0)
+    total = int(getattr(usage_obj, "total_tokens", 0) or 0)
+    text = ""
+    choices = getattr(completion, "choices", None) or []
+    if choices:
+        message = getattr(choices[0], "message", None)
+        text = str(getattr(message, "content", "") or "")
+    return {
+        "input_tokens": prompt,
+        "output_tokens": completion_tokens,
+        "total_tokens": total or prompt + completion_tokens,
+        "cached_tokens": 0,
+    }, text
+
+
+def _usage_from_http_body(exc: BaseException) -> tuple[dict[str, int], str]:
+    response = getattr(exc, "response", None)
+    raw = getattr(response, "text", None)
+    if raw is None:
+        content = getattr(response, "content", b"")
+        raw = content.decode("utf-8", "replace") if isinstance(content, bytes) else ""
+    if not isinstance(raw, str) or not raw.strip():
+        return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cached_tokens": 0}, ""
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cached_tokens": 0}, raw
+    usage = payload.get("usage") if isinstance(payload, Mapping) else {}
+    if not isinstance(usage, Mapping):
+        usage = {}
+    prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    text = ""
+    choices = payload.get("choices") if isinstance(payload, Mapping) else None
+    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
+        message = choices[0].get("message") if isinstance(choices[0].get("message"), Mapping) else {}
+        text = str(message.get("content") or "")
+    return {
+        "input_tokens": prompt,
+        "output_tokens": completion_tokens,
+        "total_tokens": int(usage.get("total_tokens") or 0) or prompt + completion_tokens,
+        "cached_tokens": 0,
+    }, text
+
+
+def schema_output_failure(exc: BaseException) -> dict[str, Any] | None:
+    """A structured-output parse failure that already spent the HTTP call.
+
+    The OpenAI client parses JSON schema inside the request. Invalid JSON, a
+    field-validator rejection, and a length cutoff raise before LangChain can
+    return ``parsed=None``. None means this is not that kind of failure.
+    """
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return None
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        name = type(current).__name__
+        if "Timeout" in name or name.startswith("API"):
+            return None
+        if name in {"LengthFinishReasonError", "ContentFilterFinishReasonError", "ValidationError", "JSONDecodeError", "OutputParserException"}:
+            completion = getattr(current, "completion", None)
+            if completion is not None:
+                usage, text = _usage_from_completion(completion)
+            else:
+                usage, text = _usage_from_http_body(current)
+            if not text:
+                usage, text = _usage_from_http_body(exc)
+            reason = "length_limit" if name == "LengthFinishReasonError" else "parse_failed"
+            return {
+                "raw": _CapturedProviderMessage(text, usage),
+                "parsed": None,
+                "parsing_error": current,
+                "reason": reason,
+            }
+        current = current.__cause__
+    return None
+
+
 def parse_structured(result, schema) -> tuple[dict, dict]:
     """Normalize ``ainvoke`` / ``abatch`` output to ``(payload, usage)``.
 
@@ -1628,14 +1720,20 @@ async def ainvoke_structured(
     first_estimate = request_input_tokens(sent, schema, tokenizer) + reserved
     # The coding caller measures this payload and flags it when it is still over.
     # The repair below is a second invocation and acquires its own allowance.
-    result = await limiter.ainvoke(
-        runnable,
-        sent,
-        allowance_estimate=first_estimate,
-        allowance_kind=allowance_kind,
-        allowance_stage=allowance_stage,
-        **extra,
-    )
+    try:
+        result = await limiter.ainvoke(
+            runnable,
+            sent,
+            allowance_estimate=first_estimate,
+            allowance_kind=allowance_kind,
+            allowance_stage=allowance_stage,
+            **extra,
+        )
+    except Exception as exc:
+        failed = schema_output_failure(exc)
+        if failed is None:
+            raise
+        result = failed
     _record_raw(result, raw_out)
     failed_raw = _raw_text(result.get("raw")) if isinstance(result, dict) else _raw_text(result)
     try:
@@ -1712,14 +1810,20 @@ async def ainvoke_structured(
             logger.warning("%s", overflow)
         try:
             limiter.schema_repairs = int(getattr(limiter, "schema_repairs", 0) or 0) + 1
-            repaired = await limiter.ainvoke(
-                runnable,
-                repair,
-                allowance_estimate=repair_estimate,
-                allowance_kind="schema_repair",
-                allowance_stage=allowance_stage,
-                **extra,
-            )
+            try:
+                repaired = await limiter.ainvoke(
+                    runnable,
+                    repair,
+                    allowance_estimate=repair_estimate,
+                    allowance_kind="schema_repair",
+                    allowance_stage=allowance_stage,
+                    **extra,
+                )
+            except Exception as exc:
+                failed = schema_output_failure(exc)
+                if failed is None:
+                    raise
+                repaired = failed
         except AllowanceExhausted as exc:
             if preserve_failed:
                 held = _preserved(first, failed_usage, reason=exc.reason, sent_messages=sent, raw_text=failed_raw)

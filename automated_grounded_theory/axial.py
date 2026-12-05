@@ -3288,14 +3288,16 @@ def build_allowance_accounting(metadata: Mapping[str, Any], usage: Mapping[str, 
             }[source]
         released[source] = released.get(source, 0) + calls
         release_reasons.setdefault(source, []).append(str(item.get("reason") or item.get("note") or "transferred"))
-    stage_names = (
+    stage_names = [
         "axial_proposal",
         "statement_copy_retry",
         "axial_counterexample",
         "axial_relation_review",
         "axial_saturation_review",
         "axial_core_review",
-    )
+    ]
+    if int(consumed.get("schema_repair") or 0) or (has_reservation and reserved_source.get("schema_repair") is not None):
+        stage_names.append("schema_repair")
     unknown_reserve = (
         "No reservation record for this stage. reserved is unknown, not zero. "
         "Consumption against an unknown reserve is not overspending."
@@ -4036,7 +4038,8 @@ def _plan_node(state: AxialState) -> dict:
         _pattern_minimum(procedure),
     )
     multi_count = len(metadata["multi_document_pairs"])
-    if calls > 0 and multi_count:
+    experiment = procedure.get("exp_axial_w1") if isinstance(procedure.get("exp_axial_w1"), Mapping) else None
+    if calls > 0 and multi_count and not experiment:
         calls = _prefer_multi_document_calls(metadata, math.ceil(multi_count / batch))
         procedure = metadata.get("procedure") or procedure
     plan = plan_relation_pairs(
@@ -4059,7 +4062,9 @@ def _plan_node(state: AxialState) -> dict:
         if _pair_key(pair)[0] and _pair_key(pair)[1]
     ]
     metadata["examined_pair_count"] = len(metadata["examined_pairs"])
-    if calls > 0 and metadata.get("multi_document_pairs"):
+    if experiment:
+        plan["round"] = [dict(row) for row in (experiment.get("round") or []) if isinstance(row, Mapping)]
+    elif calls > 0 and metadata.get("multi_document_pairs"):
         plan["round"] = _seat_multi_document_round(
             ids,
             metadata["multi_document_pairs"],
@@ -4070,7 +4075,8 @@ def _plan_node(state: AxialState) -> dict:
     priority = metadata.get("multi_document_call_priority") if isinstance(metadata.get("multi_document_call_priority"), Mapping) else {}
     block_reason = str(priority.get("block_reason") or "")
     block_reasons: dict[str, str] = {}
-    for row in metadata.get("multi_document_pairs") or []:
+    multi_rows = [] if experiment else list(metadata.get("multi_document_pairs") or [])
+    for row in multi_rows:
         if not isinstance(row, Mapping):
             continue
         key = _pair_key(row)
@@ -4760,6 +4766,8 @@ async def _structured_call(
     stage: str,
     attempt_repair: bool = True,
     repairs_kind: str | None = None,
+    spend_stage: str | None = None,
+    evidence_class: str | None = None,
 ) -> dict[str, Any]:
     """One structured provider call.
 
@@ -4770,6 +4778,73 @@ async def _structured_call(
     """
     audits: list[dict[str, Any]] = []
     origin = repairs_kind or (None if kind == "schema_repair" else kind)
+    guard_stage = str(origin or kind or stage)
+    from automated_grounded_theory.exp_axial_w1 import _output_allowance, payload_fingerprint, reserve_attempt, settle_attempt
+
+    guard_estimate = request_input_tokens(messages, schema) if messages else 0
+    ledger_stage = "schema_repair" if kind == "schema_repair" else str(spend_stage or guard_stage)
+    pricing_stage = str(repairs_kind or guard_stage) if kind == "schema_repair" else ledger_stage
+    fingerprint_rows = []
+    for message in messages or []:
+        if isinstance(message, Mapping):
+            fingerprint_rows.append({
+                "role": str(message.get("role") or message.get("type") or ""),
+                "content": str(message.get("content") or ""),
+            })
+        else:
+            fingerprint_rows.append({
+                "role": str(getattr(message, "type", "")),
+                "content": str(getattr(message, "content", "")),
+            })
+    if str(metadata.get("axial_stop") or "").startswith("provider_error"):
+        return {
+            "refused": True,
+            "unparsed": False,
+            "repair_pending": False,
+            "reason": str(metadata.get("axial_stop") or ""),
+            "parsed": {},
+            "usage": {},
+            "sent": list(messages),
+            "audits": [{
+                "kind": kind,
+                "status": "not_sent",
+                "reason": str(metadata.get("axial_stop") or ""),
+                "messages": list(messages),
+                "parsed": {},
+                "usage": {},
+                "estimated_input_tokens": guard_estimate,
+            }],
+        }
+    held = reserve_attempt(
+        metadata,
+        ledger_stage,
+        guard_estimate,
+        payload_fingerprint=payload_fingerprint({"stage": ledger_stage, "messages": fingerprint_rows}),
+        output_allowance=_output_allowance(pricing_stage),
+        evidence_class=evidence_class,
+    )
+    attempt_id = str(held.get("attempt_id") or "")
+    tracked = str(held.get("status") or "") == "reserved"
+    if str(held.get("status") or "") == "budget_blocked":
+        blocked = str(held.get("reason") or "kill_guard")
+        return {
+            "refused": True,
+            "unparsed": False,
+            "repair_pending": False,
+            "reason": blocked,
+            "parsed": {},
+            "usage": {},
+            "sent": list(messages),
+            "audits": [{
+                "kind": kind,
+                "status": "not_sent",
+                "reason": blocked,
+                "messages": list(messages),
+                "parsed": {},
+                "usage": {},
+                "estimated_input_tokens": guard_estimate,
+            }],
+        }
     try:
         (parsed, usage), sent = await ainvoke_structured(
             runtime.coder,
@@ -4785,7 +4860,35 @@ async def _structured_call(
             allowance_stage=stage,
             call_audits=audits,
         )
+    except TimeoutError:
+        from automated_grounded_theory.exp_axial_w1 import _experiment_spec, record_provider_failure
+
+        if _experiment_spec(metadata) is not None:
+            record_provider_failure(metadata, attempt_id if tracked else "", "provider_error_timeout", stage=ledger_stage)
+            return {
+                "refused": True,
+                "unparsed": False,
+                "repair_pending": False,
+                "reason": "provider_error_timeout",
+                "parsed": {},
+                "usage": {},
+                "sent": list(messages),
+                "audits": [{
+                    "kind": kind,
+                    "status": "error",
+                    "reason": "provider_error_timeout",
+                    "messages": list(messages),
+                    "parsed": {},
+                    "usage": {},
+                    "estimated_input_tokens": guard_estimate,
+                }],
+            }
+        if tracked:
+            settle_attempt(metadata, attempt_id, known=False, timed_out=True)
+        raise
     except AllowanceExhausted as exc:
+        if tracked:
+            settle_attempt(metadata, attempt_id, released=True)
         _sync_allowance(metadata, runtime)
         metadata["axial_stop"] = exc.reason
         _stamp_repair_stage(audits, origin)
@@ -4799,9 +4902,50 @@ async def _structured_call(
             "sent": list(messages),
             "audits": audits,
         }
+    except Exception as exc:
+        from automated_grounded_theory.exp_axial_w1 import (
+            _experiment_spec,
+            provider_error_code,
+            provider_failure_reason,
+            record_provider_failure,
+        )
+
+        reason = provider_failure_reason(exc)
+        code = provider_error_code(exc)
+        if reason is None or (_experiment_spec(metadata) is None and code not in {429, 500}):
+            raise
+        record_provider_failure(metadata, attempt_id if tracked else "", reason, stage=ledger_stage)
+        return {
+            "refused": True,
+            "unparsed": False,
+            "repair_pending": False,
+            "reason": reason,
+            "parsed": {},
+            "usage": {},
+            "sent": list(messages),
+            "audits": [{
+                "kind": kind,
+                "status": "error",
+                "reason": reason,
+                "messages": list(messages),
+                "parsed": {},
+                "usage": {},
+                "estimated_input_tokens": guard_estimate,
+            }],
+        }
     _sync_allowance(metadata, runtime)
     _account_responses(metadata, audits)
     _stamp_repair_stage(audits, origin)
+    known_usage = isinstance(usage, Mapping) and (
+        int(usage.get("input_tokens") or 0) > 0 or int(usage.get("output_tokens") or 0) > 0
+    )
+    if tracked:
+        settle_attempt(
+            metadata,
+            attempt_id,
+            usage=usage if isinstance(usage, Mapping) else None,
+            known=known_usage,
+        )
     repair_pending = bool(isinstance(parsed, Mapping) and parsed.get("needs_repair"))
     unparsed = bool(isinstance(parsed, Mapping) and parsed.get("_agt_unparsed")) and not repair_pending
     if unparsed:
@@ -5100,12 +5244,35 @@ async def _repair_visit(
     stage: str,
     original_raw: str,
     repairs_kind: str,
+    evidence_class: str | None = None,
 ) -> dict[str, Any]:
     """One repair visit. An over-budget or refused repair does not call the model."""
     fitted, local = _repair_over_request_budget(metadata, schema, messages, original_raw=original_raw)
     if local is not None:
         _stamp_repair_stage(local.get("audits"), repairs_kind)
         return local
+    from automated_grounded_theory.exp_axial_w1 import schema_repair_block
+
+    blocked = schema_repair_block(metadata)
+    if blocked:
+        return {
+            "refused": True,
+            "unparsed": False,
+            "repair_pending": False,
+            "reason": blocked,
+            "parsed": {},
+            "usage": {},
+            "sent": list(messages),
+            "audits": [{
+                "kind": "schema_repair",
+                "status": "not_sent",
+                "reason": blocked,
+                "messages": list(messages),
+                "parsed": {},
+                "usage": {},
+                "estimated_input_tokens": 0,
+            }],
+        }
     result = await _structured_call(
         runtime,
         schema,
@@ -5115,6 +5282,7 @@ async def _repair_visit(
         stage=stage,
         attempt_repair=False,
         repairs_kind=repairs_kind,
+        evidence_class=evidence_class,
     )
     if getattr(schema, "__name__", "") == "AxialProposalBatch":
         recovered = _recovered_proposal_batch(result)
@@ -5126,7 +5294,8 @@ async def _repair_visit(
         original_raw=original_raw,
     )
     if result.get("refused"):
-        metadata["axial_stop"] = "schema_unparsed"
+        if result.get("reason") != "schema_repair_allowance_exhausted":
+            metadata["axial_stop"] = "schema_unparsed"
         return _kept_parse_failure(result, messages=fitted, original_raw=original_raw)
     return result
 
@@ -6196,6 +6365,8 @@ def _proposal_slot_open(metadata: Mapping[str, Any], used: int) -> bool:
         if coding_ceiling and used >= coding_ceiling:
             return False
         return True
+    if isinstance(procedure.get("exp_axial_w1"), Mapping) and procedure["exp_axial_w1"].get("enabled"):
+        return int(metadata.get("exp_proposal_sends") or 0) < int(procedure.get("propose_calls") or 0)
     return used < int(procedure.get("propose_calls") or 0)
 
 
@@ -6209,6 +6380,8 @@ def _proposals_continue(metadata: Mapping[str, Any], pending: Sequence[Any], use
     """
     if _hold_is(metadata, "axial_proposal"):
         return True
+    if str(metadata.get("axial_stop") or "").startswith("provider_error"):
+        return False
     if str(metadata.get("axial_stop") or "") in {"timeout", "schema_unparsed"}:
         return False
     return bool(pending) and _proposal_slot_open(metadata, used)
@@ -6240,6 +6413,8 @@ def _route_proposals(state: AxialState) -> str:
 
 def _route_counterexamples(state: AxialState) -> str:
     metadata = state.get("metadata") or {}
+    if str(metadata.get("axial_stop") or "").startswith("provider_error"):
+        return "commit_relations"
     progress = metadata.get("counterexample_progress")
     if (isinstance(progress, Mapping) and progress.get("open")) or _hold_is(metadata, "axial_counterexample"):
         return "counterexample_worker"
@@ -6360,6 +6535,8 @@ def _propose_node(runtime: AxialRuntime):
                 messages = _repair_messages(proposal_hold)
                 original_raw = str(proposal_hold.get("raw_response") or "")
                 proposal_hold = None
+                from automated_grounded_theory.exp_axial_w1 import pair_evidence_class
+
                 result = await _repair_visit(
                     runtime,
                     metadata,
@@ -6368,6 +6545,7 @@ def _propose_node(runtime: AxialRuntime):
                     stage="coding",
                     original_raw=original_raw,
                     repairs_kind="axial_proposal",
+                    evidence_class=pair_evidence_class(metadata, sent_chunk),
                 )
             else:
                 window = list(pending[:batch])
@@ -6516,15 +6694,23 @@ def _propose_node(runtime: AxialRuntime):
             if not sent_chunk:
                 break
             if result is None:
-                result = await _structured_call(
-                    runtime,
-                    AxialProposalBatch,
-                    messages,
-                    kind="axial_proposal",
-                    metadata=metadata,
-                    stage="coding",
-                    attempt_repair=False,
-                )
+                from automated_grounded_theory.exp_axial_w1 import note_provider_spend, pair_evidence_class, proposal_gate
+
+                gated = proposal_gate(metadata, payload, estimate)
+                if gated is not None:
+                    result = gated
+                else:
+                    result = await _structured_call(
+                        runtime,
+                        AxialProposalBatch,
+                        messages,
+                        kind="axial_proposal",
+                        metadata=metadata,
+                        stage="coding",
+                        attempt_repair=False,
+                        evidence_class=pair_evidence_class(metadata, sent_chunk),
+                    )
+                    note_provider_spend(metadata, result.get("usage") if isinstance(result, Mapping) else None)
             _log_call_audits(
                 logs,
                 result["audits"],
@@ -6559,6 +6745,8 @@ def _propose_node(runtime: AxialRuntime):
                         "unexamined_pairs": list(state.get("unexamined_pairs") or []),
                         "metadata": metadata,
                     }
+            if result.get("reason") == "schema_repair_allowance_exhausted":
+                continue
             if result["refused"] or result["unparsed"]:
                 if not result["audits"]:
                     logs.append(
@@ -6582,6 +6770,8 @@ def _propose_node(runtime: AxialRuntime):
                     pending = []
                 break
             used += 1
+            if isinstance(procedure.get("exp_axial_w1"), Mapping) and procedure["exp_axial_w1"].get("enabled"):
+                metadata["exp_proposal_sends"] = int(metadata.get("exp_proposal_sends") or 0) + 1
             _remember_pairs(accounting["attempted"], sent_chunk)
             from_transfer = bool(reallocated or metadata.get("reallocation_open"))
             _append_axial_event(
@@ -6678,7 +6868,11 @@ def _propose_node(runtime: AxialRuntime):
                 )
                 retry_slots = int(procedure.get("statement_copy_retry_calls") or 0)
                 proposal_slots = int(procedure.get("propose_calls") or 0)
-                retry_call_room = used < proposal_slots + retry_slots and (not coding_ceiling or used < coding_ceiling)
+                if isinstance(procedure.get("exp_axial_w1"), Mapping) and procedure["exp_axial_w1"].get("enabled"):
+                    retries_sent = int(diagnostics.get("statement_copy_retries") or 0)
+                    retry_call_room = retries_sent < retry_slots and (not coding_ceiling or used < coding_ceiling)
+                else:
+                    retry_call_room = used < proposal_slots + retry_slots and (not coding_ceiling or used < coding_ceiling)
                 if retry_call_room and token_room and dollar_calls >= 1:
                     retry_payload = dict(payload)
                     retry_payload["statement_copy_retry"] = True
@@ -6690,6 +6884,8 @@ def _propose_node(runtime: AxialRuntime):
                         "A restated quote is still invalid."
                     )
                     retry_messages = _messages("axial_proposal", retry_payload)
+                    from automated_grounded_theory.exp_axial_w1 import pair_evidence_class
+
                     retry_result = await _structured_call(
                         runtime,
                         AxialProposalBatch,
@@ -6698,6 +6894,8 @@ def _propose_node(runtime: AxialRuntime):
                         metadata=metadata,
                         stage="coding",
                         attempt_repair=False,
+                        spend_stage="statement_copy_retry",
+                        evidence_class=pair_evidence_class(metadata, sent_chunk),
                     )
                     _log_call_audits(logs, retry_result["audits"], extra={"statement_copy_retry": True})
                     used += 1
@@ -6790,7 +6988,8 @@ def _propose_node(runtime: AxialRuntime):
         accounted = metadata.get("pair_accounting") or {}
         if not _proposals_continue(metadata, pending, used):
             propose_before = int(procedure.get("propose_calls") or 0)
-            _transfer_unused_retries(metadata, procedure)
+            if not (procedure.get("exp_axial_w1") if isinstance(procedure.get("exp_axial_w1"), Mapping) else None):
+                _transfer_unused_retries(metadata, procedure)
             procedure = metadata.get("procedure") or procedure
             added = int(procedure.get("propose_calls") or 0) - propose_before
             if added > 0 and _multi_document_rows_open(metadata):
@@ -7035,6 +7234,8 @@ async def _advance_relation_review(
             row["relation_unreviewed_reason"] = reason
             unreviewed.append({"relationship_id": relationship_id, "reason": reason})
         metadata["relation_unreviewed_rows"] = unreviewed
+        if not unreviewed:
+            metadata.pop("relation_review_incomplete", None)
         return {"relationships": updated, "metadata": metadata, "prompt_log": logs}
 
     index = int(progress.get("next_index") or 0)
@@ -7060,8 +7261,32 @@ async def _advance_relation_review(
         logs.append(audit)
         _record_audit_usage(metadata, audit)
     if stop or parsed is None:
-        reason = stop or str(metadata.get("decision_stop") or "review_error")
+        reason = stop or str((audit or {}).get("reason") or "") or str(metadata.get("decision_stop") or "review_error")
         add_stop_reason(progress, reason)
+        from automated_grounded_theory.exp_axial_w1 import _experiment_spec
+
+        stage_now = str(metadata.get("provider_error_stage") or "")
+        hold_review = _experiment_spec(metadata) is not None and (
+            reason == "review_error" or (str(reason).startswith("provider_error") and stage_now in {"", "axial_relation_review"})
+        )
+        if hold_review:
+            progress["open"] = False
+            metadata["decision_chunk_state"] = progress
+            metadata["relation_review_incomplete"] = reason
+            if reason == "review_error":
+                history = [item for item in (metadata.get("provider_error_history") or []) if isinstance(item, dict)]
+                history.append({"reason": "review_error", "stage": "axial_relation_review"})
+                metadata["provider_error_history"] = history
+                metadata["provider_error_stage"] = "axial_relation_review"
+            metadata["status"] = "incomplete"
+            metadata["complete"] = False
+            reviewed = {str(item) for item in (progress.get("reviewed_ids") or [])}
+            metadata["relation_unreviewed_rows"] = [
+                {"relationship_id": str(row.get("relationship_id") or ""), "reason": reason}
+                for row in relationships
+                if str(row.get("relationship_id") or "") and str(row.get("relationship_id") or "") not in reviewed
+            ]
+            return {"relationships": relationships, "metadata": metadata, "prompt_log": logs}
         if parsed is None and audit and str(audit.get("status") or "") not in {"omitted", "refused", "not_sent"}:
             note_chunk_send(progress, audit, estimate=int((audit or {}).get("estimated_input_tokens") or 0))
         progress["next_index"] = len(chunks)
@@ -7213,7 +7438,8 @@ def _counterexample_node(runtime: AxialRuntime):
         allowance = int(procedure.get("counterexample_calls") or 0)
         batch = max(1, int((metadata.get("performance") or {}).get("batch_size") or 1))
         slots = allowance * batch
-        if _multi_document_rows_open(metadata) and not _hold_is(metadata, "axial_counterexample"):
+        experiment_on = isinstance(procedure.get("exp_axial_w1"), Mapping) and procedure["exp_axial_w1"].get("enabled")
+        if _multi_document_rows_open(metadata) and not _hold_is(metadata, "axial_counterexample") and not experiment_on:
             _assign_multi_document_statuses(metadata, close=False)
             if _multi_document_rows_open(metadata) and allowance > 0 and not metadata.get("counterexample_reallocation_used"):
                 returned_calls, allowance_fit = _permit_reallocated_proposals(
@@ -7563,11 +7789,19 @@ def _counterexample_node(runtime: AxialRuntime):
                     relationship_id=str((chunk[0] if chunk else {}).get("relationship_id") or ""),
                     estimated_input_tokens=estimate,
                 )
+                from automated_grounded_theory.exp_axial_w1 import pair_evidence_class
+
+                counter_pairs = []
+                for item in chunk:
+                    relationship = by_id.get(str(item.get("relationship_id") or ""))
+                    if isinstance(relationship, Mapping):
+                        counter_pairs.append(relationship)
                 result = await _structured_call(
                     runtime,
                     AxialCounterexampleBatch,
                     messages,
                     kind="axial_counterexample",
+                    evidence_class=pair_evidence_class(metadata, counter_pairs),
                     metadata=metadata,
                     stage="coding",
                     attempt_repair=False,
@@ -7604,7 +7838,7 @@ def _counterexample_node(runtime: AxialRuntime):
                             },
                         )
                     )
-                if result["refused"]:
+                if result["refused"] and not str(result.get("reason") or "").startswith("provider_error"):
                     pending = []
                 break
             used += 1
@@ -7660,6 +7894,8 @@ def _counterexample_node(runtime: AxialRuntime):
                         warnings.append(SYNTHETIC_LIMITATION)
             break
         stop_now = str(metadata.get("axial_stop") or "")
+        if stop_now.startswith("provider_error"):
+            return _counterexample_partial()
         if pending and made < allowance and stop_now not in {
             "timeout",
             "schema_unparsed",
@@ -8039,7 +8275,7 @@ _REPAIR_STAGES = {
 }
 
 
-def _usage_stage_name(row: Mapping[str, Any]) -> str:
+def _usage_stage_name(row: Mapping[str, Any], *, schema_repairs_are_own_stage: bool = False) -> str:
     """One leaf stage. A coding subtotal is not a leaf and is not counted twice.
 
     A schema repair is counted on the stage whose output it repairs. It is not
@@ -8050,6 +8286,8 @@ def _usage_stage_name(row: Mapping[str, Any]) -> str:
     if row.get("statement_copy_retry") is True or kind == "statement_copy_retry":
         return "statement_copy_retry"
     if kind == "schema_repair":
+        if schema_repairs_are_own_stage:
+            return "schema_repair"
         repaired = str(row.get("repairs_kind") or "")
         if repaired in _REPAIR_STAGES:
             return _REPAIR_STAGES[repaired]
@@ -8108,7 +8346,7 @@ def _call_usage_report(
         if not isinstance(row, Mapping):
             continue
         status = str(row.get("status") or "")
-        if status in {"omitted", "deferred", "refused", "not_sent"}:
+        if status in {"omitted", "deferred", "refused", "not_sent", "reused"}:
             continue
         usage = row.get("usage") if isinstance(row.get("usage"), Mapping) else {}
         has_input = "input_tokens" in usage and usage.get("input_tokens") is not None
@@ -8121,7 +8359,8 @@ def _call_usage_report(
             completeness = "partial"
         else:
             completeness = "unknown"
-        stage = _usage_stage_name(row)
+        experiment = (procedure or {}).get("exp_axial_w1") if isinstance((procedure or {}).get("exp_axial_w1"), Mapping) else None
+        stage = _usage_stage_name(row, schema_repairs_are_own_stage=bool(experiment and experiment.get("enabled")))
         recorded = {
             "kind": row.get("kind"),
             "stage": stage,
@@ -8642,6 +8881,17 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
         metadata["graph_finished"] = True
         metadata["analytical_coverage"] = "incomplete"
         return
+    from automated_grounded_theory.exp_axial_w1 import _experiment_spec
+
+    if _experiment_spec(metadata) is not None:
+        axial_stop = str(metadata.get("axial_stop") or "")
+        if axial_stop.startswith("provider_error") or metadata.get("relation_review_incomplete"):
+            metadata["status"] = "incomplete"
+            metadata["complete"] = False
+            metadata["graph_finished"] = True
+            metadata["analytical_coverage"] = "partial"
+            metadata["stop"] = axial_stop or str(metadata.get("relation_review_incomplete") or "")
+            return
     metadata["graph_finished"] = True
     required = [
         row for row in (metadata.get("stage_outcomes") or {}).values()
@@ -8679,9 +8929,18 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
         metadata["analytical_coverage"] = "budget_limited"
         metadata["stop"] = analytical_stop or "budget_limited"
         return
+    unreviewed = metadata.get("relation_unreviewed_rows") or []
+    if _experiment_spec(metadata) is not None and unreviewed:
+        metadata["status"] = "incomplete"
+        metadata["complete"] = False
+        metadata["analytical_coverage"] = "partial"
+        metadata["stop"] = str(metadata.get("relation_review_incomplete") or metadata.get("decision_stop") or "unreviewed_relations")
+        return
     metadata["status"] = "complete"
     metadata["complete"] = True
     metadata["analytical_coverage"] = "complete"
+    if _experiment_spec(metadata) is not None and str(metadata.get("stop") or "").startswith("provider_error"):
+        metadata["stop"] = ""
     metadata.setdefault("stop", "")
 
 
@@ -12076,6 +12335,15 @@ def _axial_budget_resume_entry(state: Mapping[str, Any]) -> str | None:
         return "score_candidates"
     if kind == "axial_relation_review" and allowance:
         return "propose_relations"
+    stage = str(meta.get("provider_error_stage") or "")
+    if meta.get("relation_review_incomplete") and stage in {"", "axial_relation_review"}:
+        return "relation_checkpoint"
+    if str(meta.get("axial_stop") or "").startswith("provider_error") and stage == "axial_relation_review":
+        return "relation_checkpoint"
+    if str(meta.get("axial_stop") or "").startswith("provider_error") and stage == "axial_counterexample":
+        return "relation_checkpoint"
+    if str(meta.get("axial_stop") or "").startswith("provider_error"):
+        return "propose_relations"
     if allowance and str(meta.get("stage") or "") == "axial" and kind != "axial_relation_review":
         return "saturation_indicators"
     return None
@@ -12177,12 +12445,45 @@ async def _invoke(builder, saver, initial: AxialState | None, *, thread_id: str,
             elif finished_entry:
                 merged = dict(saved_meta)
                 merged["procedure"] = {**dict(saved_meta.get("procedure") or {}), **dict(procedure)}
-                progress = dict(merged.get("decision_chunk_state") or {})
-                if progress:
-                    progress["open"] = True
-                    progress["provisional"] = True
-                    merged["decision_chunk_state"] = progress
+                axial_stop = str(merged.get("axial_stop") or "")
+                stage = str(merged.get("provider_error_stage") or "")
+                provider_resume = axial_stop.startswith("provider_error") or bool(merged.get("relation_review_incomplete"))
+                if provider_resume and (stage == "axial_relation_review" or merged.get("relation_review_incomplete")):
+                    progress = dict(merged.get("decision_chunk_state") or {})
+                    if progress.get("kind") == "axial_relation_review":
+                        reviewed = {str(item) for item in (progress.get("reviewed_ids") or [])}
+                        chunks = list(progress.get("chunks") or [])
+                        next_index = len(chunks)
+                        for index, chunk in enumerate(chunks):
+                            if any(str(item) not in reviewed for item in chunk):
+                                next_index = index
+                                break
+                        progress["next_index"] = next_index
+                        progress["open"] = True
+                        progress["provisional"] = True
+                        progress["stop_reasons"] = [
+                            item for item in (progress.get("stop_reasons") or [])
+                            if not str(item).startswith("provider_error") and str(item) != "review_error"
+                        ]
+                        merged["decision_chunk_state"] = progress
+                    merged.pop("relation_review_incomplete", None)
+                elif provider_resume and stage == "axial_counterexample":
+                    pass
+                elif provider_resume:
+                    progress = merged.get("decision_chunk_state")
+                    if isinstance(progress, Mapping) and progress.get("kind") == "axial_relation_review" and not progress.get("reviewed_ids"):
+                        merged.pop("decision_chunk_state", None)
+                else:
+                    progress = dict(merged.get("decision_chunk_state") or {})
+                    if progress:
+                        progress["open"] = True
+                        progress["provisional"] = True
+                        merged["decision_chunk_state"] = progress
                 merged.pop("decision_stop", None)
+                if axial_stop.startswith("provider_error"):
+                    merged.pop("axial_stop", None)
+                    if str(merged.get("stop") or "").startswith("provider_error"):
+                        merged["stop"] = ""
                 merged["core_selection_withheld"] = False
                 await graph.aupdate_state(config, {"metadata": merged}, as_node=finished_entry)
                 await graph.ainvoke(None, config, durability=durability)
@@ -12538,6 +12839,26 @@ class AxialDecisionReviewer:
             metadata["decision_stop"] = stop
             audit.update(status="omitted", reason=stop, needs_review=True, flagged=True)
             return None, audit
+        if str(metadata.get("axial_stop") or "").startswith("provider_error"):
+            audit.update(status="not_sent", reason=str(metadata.get("axial_stop") or ""), needs_review=True, flagged=True)
+            return None, audit
+        from automated_grounded_theory.exp_axial_w1 import _output_allowance, payload_fingerprint, reserve_attempt, settle_attempt
+
+        guard_stage = str(checkpoint or "decision_review")
+        held = reserve_attempt(
+            metadata,
+            guard_stage,
+            estimate,
+            payload_fingerprint=payload_fingerprint(audit["messages"]),
+            output_allowance=_output_allowance(guard_stage),
+        )
+        attempt_id = str(held.get("attempt_id") or "")
+        tracked = str(held.get("status") or "") == "reserved"
+        if str(held.get("status") or "") == "budget_blocked":
+            blocked = str(held.get("reason") or "kill_guard")
+            metadata["decision_stop"] = blocked
+            audit.update(status="not_sent", reason=blocked, needs_review=True, flagged=True)
+            return None, audit
         calls = int(metadata.get("decision_calls_used", 0))
         tokens = int(metadata.get("axial_tokens_estimated") or metadata.get("decision_tokens_used") or 0)
         shared = getattr(self.limiter, "provider_allowance", None)
@@ -12556,6 +12877,9 @@ class AxialDecisionReviewer:
                 allowance_stage=stage,
             )
             audit["usage"] = usage_from_result(response)
+            known_usage = int(audit["usage"].get("input_tokens") or 0) > 0 or int(audit["usage"].get("output_tokens") or 0) > 0
+            if tracked:
+                settle_attempt(metadata, attempt_id, usage=audit["usage"], known=known_usage)
             raw = response.get("raw") if isinstance(response, dict) else None
             audit["raw_response"] = str(getattr(raw, "content", ""))
             parsed, _usage = parse_structured(response, schema)
@@ -12575,13 +12899,42 @@ class AxialDecisionReviewer:
             else:
                 metadata["decision_tokens_used"] = tokens + estimate
             return parsed, audit
+        except TimeoutError:
+            from automated_grounded_theory.exp_axial_w1 import _experiment_spec, record_provider_failure
+
+            if _experiment_spec(metadata) is not None:
+                record_provider_failure(metadata, attempt_id if tracked else "", "provider_error_timeout", stage=guard_stage)
+                audit.update(status="error", reason="provider_error_timeout", needs_review=True, flagged=True)
+                return None, audit
+            if tracked:
+                settle_attempt(metadata, attempt_id, known=False, timed_out=True)
+            raise
         except AllowanceExhausted as exc:
+            if tracked:
+                settle_attempt(metadata, attempt_id, released=True)
             metadata["decision_stop"] = exc.reason
             audit.update(status="omitted", reason=exc.reason, needs_review=True, flagged=True)
             return None, audit
         except Exception as exc:
+            from automated_grounded_theory.exp_axial_w1 import (
+                _experiment_spec,
+                provider_error_code,
+                provider_failure_reason,
+                record_provider_failure,
+            )
+
+            reason = provider_failure_reason(exc)
+            code = provider_error_code(exc)
+            if reason is not None and (_experiment_spec(metadata) is not None or code in {429, 500}):
+                record_provider_failure(metadata, attempt_id if tracked else "", reason, stage=guard_stage)
+                audit.update(status="error", reason=reason, needs_review=True, flagged=True)
+                return None, audit
+            if tracked and _experiment_spec(metadata) is not None:
+                settle_attempt(metadata, attempt_id, known=False, failed=True)
+            elif tracked and reason is None:
+                settle_attempt(metadata, attempt_id, known=False, failed=True)
             metadata["decision_stop"] = "review_error"
-            audit.update(status="error", error=f"{type(exc).__name__}: {exc}")
+            audit.update(status="error", error=f"{type(exc).__name__}: {exc}", reason="review_error")
             return None, audit
 
 
@@ -12749,6 +13102,7 @@ async def aaxial_code(
     durability: str = "async",
     examined_pairs: Sequence[Mapping[str, Any]] | None = None,
     exploration_quotas: Mapping[str, int] | None = None,
+    experiment: Mapping[str, Any] | None = None,
 ) -> AxialResult:
     """Propose paradigm relationships and saturation indicators.
 
@@ -12809,14 +13163,33 @@ async def aaxial_code(
         max_core_review_call_hard_limit=max_core_review_call_hard_limit,
         max_core_review_token_hard_limit=max_core_review_token_hard_limit,
     )
+    if experiment is not None:
+        from automated_grounded_theory.exp_axial_w1 import EXPERIMENT_ID, apply_experiment_procedure
+
+        if str(experiment.get("id") or "") != EXPERIMENT_ID:
+            raise AxialError("The only axial experiment is exp-axial-w1.")
+        procedure = apply_experiment_procedure(procedure, experiment)
     metadata = {
         "procedure": procedure,
         "allowance_reserved": {
             "axial_proposal": int(procedure.get("propose_calls") or 0),
             "statement_copy_retry": int(procedure.get("statement_copy_retry_calls") or 0),
             "axial_counterexample": int(procedure.get("counterexample_calls") or 0),
-            "axial_relation_review": int(procedure.get("max_decision_calls") or 0),
-            "axial_saturation_review": int(procedure.get("max_decision_calls") or 0),
+            "axial_relation_review": int(
+                (procedure.get("exp_axial_w1") or {}).get("allowances", {}).get("axial_relation_review")
+                if isinstance(procedure.get("exp_axial_w1"), Mapping)
+                else procedure.get("max_decision_calls") or 0
+            ),
+            "axial_saturation_review": int(
+                (procedure.get("exp_axial_w1") or {}).get("allowances", {}).get("axial_saturation_review")
+                if isinstance(procedure.get("exp_axial_w1"), Mapping)
+                else procedure.get("max_decision_calls") or 0
+            ),
+            "schema_repair": (
+                (procedure.get("exp_axial_w1") or {}).get("allowances", {}).get("schema_repair")
+                if isinstance(procedure.get("exp_axial_w1"), Mapping)
+                else None
+            ),
             "axial_core_review": procedure.get("max_core_review_calls"),
         },
         "allowance_transfers": [dict(item) for item in (procedure.get("allowance_transfers") or []) if isinstance(item, Mapping)],
