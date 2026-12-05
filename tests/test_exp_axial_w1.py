@@ -673,6 +673,12 @@ def test_exp_axial_w1_unexamined_single_document_round(tmp_path):
     failures = metrics["overall"]["eligibility_failures_by_reason"]
     dispositions = {row.get("reviewer_disposition") for row in reviewed}
     assert {"accepted", "rejected", "proposed"} <= dispositions
+    by_endpoints = {
+        tuple(sorted((str(row.get("from_id") or ""), str(row.get("to_id") or "")))): row.get("reviewer_disposition")
+        for row in reviewed
+    }
+    assert by_endpoints[("x0", "y0")] == "accepted"
+    assert by_endpoints[("x1", "y1")] == "rejected"
     proposed_rows = sum(1 for row in reviewed if row.get("reviewer_disposition") == "proposed")
     assert report["relation_review"]["left_proposed"] == proposed_rows
     assert metrics["overall"]["left_proposed"] == proposed_rows
@@ -1967,6 +1973,50 @@ def _anchored(*names: str) -> list[dict]:
     return [{"endpoint": name, "anchored": True, "quote": "quote", "reason": ""} for name in names]
 
 
+def test_fixture_dry_run_pins_accepted_rejected_and_proposed(tmp_path):
+    """Empty history, seed 4401, frozen fingerprints. Swapping the two tier-2 rows fails."""
+    source, _quotes = _corpus()
+    history = tmp_path / "examined-history.json"
+    _history(history, [], [])
+    frozen = json.loads(Path("tests/fixtures/exp_axial_w1_freeze.json").read_text(encoding="utf-8"))
+    from automated_grounded_theory.exp_axial_w1 import _all_prompts, _sha
+
+    assert frozen["prompts"] == "ac9887392bccb872bbf0847539295c6b5660b6e48ce4f8755a0d4155caf153ed"
+    assert _sha(_all_prompts()) == frozen["prompts"]
+    report = exp_axial_w1(
+        source,
+        _RejectingCoder(),
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+    )
+    metrics = report["metrics"]["overall"]
+    assert report["status"] == "completed"
+    assert report["new_spend"]["calls"] == 29
+    assert metrics["new_pairs_examined"] == 12
+    assert metrics["grounded_assertions"] == 11
+    assert metrics["reviewer_accepted"] == 1
+    assert metrics["reviewer_rejected"] == 1
+    assert metrics["left_proposed"] == 10
+    assert metrics["downstream_eligible"] == 0
+    assert report["relation_review"]["left_proposed"] == 10
+    assert report["relation_review"]["by_class"][CLASS_SAME]["left_proposed"] == 8
+    assert report["relation_review"]["by_class"][CLASS_LEXICAL]["left_proposed"] == 2
+    reviewed = [row for row in report["result"].relationships if not row.get("synthetic")]
+    by_endpoints = {
+        tuple(sorted((str(row.get("from_id") or ""), str(row.get("to_id") or "")))): row.get("reviewer_disposition")
+        for row in reviewed
+    }
+    assert by_endpoints[("x0", "y0")] == "accepted"
+    assert by_endpoints[("x1", "y1")] == "rejected"
+    assert sum(1 for row in reviewed if row.get("reviewer_disposition") == "proposed") == 10
+    assert sum(1 for row in reviewed if row.get("reviewer_disposition") == "accepted") == 1
+    assert sum(1 for row in reviewed if row.get("reviewer_disposition") == "rejected") == 1
+
+
 def test_dry_run_review_leaves_tier_1_proposed_and_counts_it():
     """Proposed is not accepted and not rejected. Dropping or remapping it fails this test."""
     import importlib.util
@@ -2024,7 +2074,20 @@ def test_dry_run_review_leaves_tier_1_proposed_and_counts_it():
         "Tier 3 is not verified here. The reviewer does not set verified.",
     )
     assert relation_review_decision({"evidence_tier": 4, "endpoint_anchoring": _anchored("from", "to")})[0] == "proposed"
+    assert relation_review_decision({"evidence_tier": 5, "endpoint_anchoring": _anchored("from", "to")})[0] == "proposed"
+    assert relation_review_decision({"evidence_tier": "nope"})[0] == "proposed"
     assert "missing" in relation_review_decision({"evidence_tier": True})[1]
+    assert relation_review_decision({"evidence_tier": True})[0] == "proposed"
+    assert "verified" not in {relation_review_decision(row)[0] for row in (
+        {"evidence_tier": 0},
+        {"evidence_tier": 1},
+        {"evidence_tier": 2, "endpoint_anchoring": _anchored("from", "to")},
+        {"evidence_tier": 2, "endpoint_anchoring": _anchored("from")},
+        {"evidence_tier": 3},
+        {"evidence_tier": 4},
+        {"evidence_tier": True},
+        {"evidence_tier": "nope"},
+    )}
     assert all(relation_review_decision(row)[1] for row in (tier_1, both, one))
 
     def reviewed(row, disposition):
