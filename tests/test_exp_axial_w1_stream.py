@@ -488,6 +488,62 @@ def test_a_progressing_stream_outlasts_the_idle_timeout_inside_exp_axial_w1(tmp_
     assert report.get("reason") != "provider_error_timeout"
 
 
+def test_a_silence_before_response_headers_fails_at_the_create_idle_timeout():
+    """The per-request timeout passed to create() is the idle gap.
+
+    The transport client timeout is the long backstop. Dropping the timeout
+    argument on create() lets this request wait out the 0.8s header delay.
+    """
+    from automated_grounded_theory.exp_axial_w1 import _assemble_streamed_message, apply_experiment_stream
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            time.sleep(0.8)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(_event(VALID, None, None))
+            self.wfile.write(_event("", "stop", None))
+            self.wfile.write(_event(None, None, USAGE))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+        def log_message(self, fmt, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    model = ChatXAI(
+        model="grok-4.20-0309-non-reasoning",
+        api_key="dummy",
+        base_url=f"http://{host}:{port}/v1",
+        timeout=5,
+        max_retries=0,
+    )
+    force_sdk_max_retries(model, timeout=5)
+    apply_experiment_stream(model, True, idle_timeout=0.3, total_timeout=5)
+    started = time.perf_counter()
+    try:
+        with pytest.raises(Exception):
+            asyncio.run(
+                _assemble_streamed_message(
+                    model,
+                    _messages_for_call(),
+                    schema=AxialProposalBatch,
+                    method="json_schema",
+                    strict=None,
+                )
+            )
+        assert time.perf_counter() - started < 0.7
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+
+
 def test_a_silent_stream_fails_at_the_idle_timeout_inside_exp_axial_w1(tmp_path):
     started = time.perf_counter()
     hits, report = _run_experiment(tmp_path, "silent", idle=0.4, total=2.5)
@@ -511,7 +567,7 @@ def test_request_timeout_is_read_when_the_run_starts(monkeypatch, tmp_path):
     history = tmp_path / "examined-history.json"
     _history(history, [], [])
 
-    def _check(stream: bool) -> None:
+    def _check(stream: bool, *, ceiling: float | None = None, wall: float | None = None) -> None:
         captured = {}
 
         def _stop(source_arg, model, *args, **kwargs):
@@ -530,23 +586,187 @@ def test_request_timeout_is_read_when_the_run_starts(monkeypatch, tmp_path):
         )
         assert float(model.request_timeout) == 11
         assert exp.transport_timeout(model) == 11
+        kwargs = {
+            "history_path": history,
+            "frozen_fingerprints": {},
+            "commit": "offline-fixture",
+            "stream": stream,
+        }
+        if ceiling is not None:
+            kwargs["stream_total_timeout_seconds"] = ceiling
+        if stream and ceiling is None:
+            with pytest.raises(exp.AxialError, match="greater than the client timeout"):
+                exp.exp_axial_w1(source, model, **kwargs)
+            assert "wall" not in captured
+            return
         with pytest.raises(exp.AxialError, match="stopped before the model call"):
-            exp.exp_axial_w1(
-                source,
-                model,
-                history_path=history,
-                frozen_fingerprints={},
-                commit="offline-fixture",
-                stream=stream,
-            )
-        assert captured["wall"] == 1234.0
+            exp.exp_axial_w1(source, model, **kwargs)
+        assert captured["wall"] == wall
         assert captured["client"] == 1234.0
         assert captured["during"] == 1234.0
         assert float(model.request_timeout) == 1234.0
         assert exp.transport_timeout(model) == 1234.0
 
-    _check(False)
+    _check(False, wall=1234.0)
     _check(True)
+    _check(True, ceiling=2500.0, wall=2500.0)
+
+
+@pytest.mark.parametrize("idle", [900.0, 1000.0, 1234.0])
+def test_an_omitted_stream_ceiling_is_refused_when_idle_is_at_least_900(idle):
+    """An omitted ceiling is 900. It must stay strictly above the idle gap."""
+    import automated_grounded_theory.exp_axial_w1 as exp
+
+    with pytest.raises(exp.AxialError, match="greater than the client timeout"):
+        exp.exp_axial_w1(
+            {},
+            object(),
+            history_path="unused",
+            frozen_fingerprints={},
+            stream=True,
+            request_timeout=idle,
+        )
+
+
+def test_a_patched_idle_at_the_default_ceiling_does_not_resolve_equal(monkeypatch):
+    import automated_grounded_theory.exp_axial_w1 as exp
+
+    monkeypatch.setattr(exp, "EXPERIMENT_REQUEST_TIMEOUT", 900.0)
+    with pytest.raises(exp.AxialError, match="greater than the client timeout"):
+        exp.exp_axial_w1(
+            {},
+            object(),
+            history_path="unused",
+            frozen_fingerprints={},
+            stream=True,
+        )
+    assert exp.resolved_stream_ceiling(300.0, None) == 900.0
+    assert exp.resolved_stream_ceiling(899.0, None) == 900.0
+    with pytest.raises(exp.AxialError, match="greater than the client timeout"):
+        exp.resolved_stream_ceiling(900.0, None)
+    with pytest.raises(exp.AxialError, match="greater than the client timeout"):
+        exp.resolved_stream_ceiling(900.0, 900.0)
+
+
+def test_non_stream_wall_cap_is_the_idle_timeout(monkeypatch, tmp_path):
+    """A 300 second run keeps the wall at the idle timeout, not the 900 second ceiling."""
+    import automated_grounded_theory.exp_axial_w1 as exp
+    from tests.test_exp_axial_w1 import _corpus, _history
+
+    monkeypatch.setattr(exp, "fingerprint_differences", lambda frozen, current: [])
+    source, _quotes = _corpus()
+    history = tmp_path / "examined-history.json"
+    _history(history, [], [])
+    captured = {}
+
+    def _stop(source_arg, model, *args, **kwargs):
+        del source_arg, args
+        captured["wall"] = kwargs.get("axial_request_timeout")
+        captured["client"] = exp.transport_timeout(model)
+        captured["during"] = float(model.request_timeout)
+        captured["streaming"] = exp.experiment_streaming(model)
+        raise exp.AxialError("stopped before the model call")
+
+    monkeypatch.setattr(exp, "axial_code", _stop)
+    model = ChatXAI(
+        model="grok-4.20-0309-non-reasoning",
+        api_key="dummy",
+        timeout=11,
+        max_retries=0,
+    )
+    with pytest.raises(exp.AxialError, match="stopped before the model call"):
+        exp.exp_axial_w1(
+            source,
+            model,
+            history_path=history,
+            frozen_fingerprints={},
+            commit="offline-fixture",
+            stream=False,
+        )
+    assert captured["streaming"] is False
+    assert captured["wall"] == exp.EXPERIMENT_REQUEST_TIMEOUT == 300.0
+    assert captured["wall"] != exp.EXPERIMENT_STREAM_TOTAL_TIMEOUT
+    assert captured["client"] == 300.0
+    assert captured["during"] == 300.0
+    assert float(model.request_timeout) == 300.0
+    assert exp.transport_timeout(model) == 300.0
+
+
+def test_an_explicit_ceiling_of_1800_is_what_the_fingerprint_records(monkeypatch, tmp_path):
+    """Idle 900 and an explicit ceiling of 1800 stay on the fingerprint.
+
+    An omitted ceiling on the default 300 second idle stays 900, which is
+    still above that idle gap. A streamed model with the ceiling removed does
+    not match the recorded one.
+    """
+    import automated_grounded_theory.exp_axial_w1 as exp
+    from tests.test_exp_axial_w1 import _corpus, _history
+
+    compare = exp.fingerprint_differences
+    monkeypatch.setattr(exp, "fingerprint_differences", lambda frozen, current: [])
+    source, _quotes = _corpus()
+    history = tmp_path / "examined-history.json"
+    _history(history, [], [])
+    captured = {}
+
+    def _stop(source_arg, model, *args, **kwargs):
+        del source_arg, args
+        captured["wall"] = kwargs.get("axial_request_timeout")
+        captured["client"] = exp.transport_timeout(model)
+        raise exp.AxialError("stopped before the model call")
+
+    monkeypatch.setattr(exp, "axial_code", _stop)
+
+    def _model():
+        return ChatXAI(
+            model="grok-4.20-0309-non-reasoning",
+            api_key="dummy",
+            timeout=11,
+            max_retries=0,
+        )
+
+    model = _model()
+    with pytest.raises(exp.AxialError, match="stopped before the model call"):
+        exp.exp_axial_w1(
+            source,
+            model,
+            history_path=history,
+            frozen_fingerprints={},
+            commit="offline-fixture",
+            stream=True,
+        )
+    assert captured["wall"] == 900.0
+    assert captured["wall"] > captured["client"] == 300.0
+
+    captured.clear()
+    model = _model()
+    with pytest.raises(exp.AxialError, match="stopped before the model call"):
+        exp.exp_axial_w1(
+            source,
+            model,
+            history_path=history,
+            frozen_fingerprints={},
+            commit="offline-fixture",
+            stream=True,
+            request_timeout=900,
+            stream_total_timeout_seconds=1800,
+        )
+    assert captured["wall"] == 1800.0
+    assert captured["client"] == 900.0
+    recorded = exp.experiment_model_config(model, timeout=900.0, seed=4401)
+    assert recorded["stream_total_timeout_seconds"] == 1800.0
+    assert recorded["settings"]["stream_total_timeout_seconds"] == 1800.0
+    assert recorded["timeout"] == 900.0
+    pinned = exp._sha(recorded)
+    object.__delattr__(model, "_agt_stream_total_timeout")
+    bare = exp.experiment_model_config(model, timeout=900.0, seed=4401)
+    assert "stream_total_timeout_seconds" not in bare
+    assert "stream_total_timeout_seconds" not in bare["settings"]
+    assert exp._sha(bare) != pinned
+    assert compare(
+        {"model_config": exp._sha(bare)},
+        {"model_config": pinned},
+    ) == ["model_config"]
 
 
 def test_an_explicit_stream_ceiling_must_exceed_the_idle_timeout():

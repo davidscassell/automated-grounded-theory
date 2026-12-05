@@ -67,8 +67,9 @@ LEXICAL_ELIGIBILITY_STATEMENT = (
 EXPERIMENT_MODEL_NAME = "grok-4.20-0309-non-reasoning"
 # Frozen client timeout. The package default for other graphs stays 120.
 EXPERIMENT_REQUEST_TIMEOUT = 300.0
-# Elapsed ceiling for one streamed call. The 300s client timeout is only the
-# idle gap between chunks. This ceiling is what the wall deadline uses.
+# Elapsed ceiling for one streamed call when the caller does not pass one.
+# It is used only when it is greater than the idle gap. A client timeout of
+# 900 or more has to pass a greater ceiling; the run refuses to start otherwise.
 EXPERIMENT_STREAM_TOTAL_TIMEOUT = 900.0
 DEFAULT_REQUEST_TIMEOUT = EXPERIMENT_REQUEST_TIMEOUT
 FROZEN_TOKEN_PRICES = {
@@ -301,6 +302,28 @@ def configured_timeout(model: Any, requested: float | None) -> float | None:
     return float(requested)
 
 
+def resolved_stream_ceiling(idle: float, stream_total_timeout_seconds: float | None) -> float:
+    """Elapsed ceiling for one streamed call. It is always above the idle gap.
+
+    An omitted ceiling is ``EXPERIMENT_STREAM_TOTAL_TIMEOUT``, read here. When
+    that is not greater than ``idle``, including a client timeout of 900 or
+    more, the run refuses to start. An explicit ceiling has the same rule.
+    The fingerprint then records this resolved value.
+    """
+    if stream_total_timeout_seconds is None:
+        total = float(EXPERIMENT_STREAM_TOTAL_TIMEOUT)
+    else:
+        total = float(stream_total_timeout_seconds)
+    if idle > 0 and total <= idle:
+        raise AxialError(
+            "stream_total_timeout_seconds must be greater than the client timeout. "
+            f"The omitted ceiling is {float(EXPERIMENT_STREAM_TOTAL_TIMEOUT):g} seconds. "
+            "The client timeout is the idle gap between chunks, including the wait "
+            "for response headers. Pass a ceiling greater than that gap."
+        )
+    return total
+
+
 def build_experiment_model(
     name: str = EXPERIMENT_MODEL_NAME,
     *,
@@ -313,8 +336,8 @@ def build_experiment_model(
 
     ``stream`` defaults to false. The default client and its fingerprint stay
     the non-streaming client. ``timeout`` is the client timeout. On a streamed
-    client it is the idle gap, and ``stream_total_timeout_seconds`` is the
-    elapsed ceiling.
+    client it is the idle gap. An omitted ``stream_total_timeout_seconds`` is
+    900 seconds, and that ceiling must be greater than the idle gap.
     """
     from langchain_xai import ChatXAI
 
@@ -322,11 +345,7 @@ def build_experiment_model(
     force_sdk_max_retries(model, timeout=float(timeout))
     apply_experiment_sampling(model, seed=DEFAULT_SEED)
     if stream:
-        total = (
-            EXPERIMENT_STREAM_TOTAL_TIMEOUT
-            if stream_total_timeout_seconds is None
-            else float(stream_total_timeout_seconds)
-        )
+        total = resolved_stream_ceiling(float(timeout), stream_total_timeout_seconds)
         apply_experiment_stream(model, True, idle_timeout=float(timeout), total_timeout=total)
     else:
         apply_experiment_stream(model, False)
@@ -671,6 +690,9 @@ def experiment_model_config(model: Any, *, timeout: float | None, seed: int = DE
     if experiment_streaming(model):
         config["stream"] = True
         config["stream_options"] = {"include_usage": True}
+        # Record only a ceiling this model already resolved. Filling 900 in
+        # here would let a model fingerprinted without a ceiling match a run
+        # that applied the default.
         total = experiment_stream_total_timeout(model)
         if total is not None:
             config["stream_total_timeout_seconds"] = total
@@ -2817,9 +2839,12 @@ def exp_axial_w1(
     called. A fingerprint mismatch raises before a model call. ``stream``
     defaults to false. Turning it on changes the model fingerprint.
 
-    ``request_timeout`` is the client timeout. Off stream, it is also the
-    elapsed limit. On stream, it is only the idle gap between chunks, and
-    ``stream_total_timeout_seconds`` is the elapsed limit the wall deadline uses.
+    ``request_timeout`` is the client timeout, read from
+    ``EXPERIMENT_REQUEST_TIMEOUT`` when omitted. Off stream, it is also the
+    elapsed limit. On stream, it is only the idle gap between chunks, including
+    the wait for response headers. An omitted ``stream_total_timeout_seconds``
+    is 900 seconds. The run refuses to start when that ceiling is not greater
+    than the idle gap.
     """
     if int(axial_kwargs.get("pattern_min_cases", PATTERN_MIN_CASES) or PATTERN_MIN_CASES) != PATTERN_MIN_CASES:
         raise AxialError("exp-axial-w1 does not change pattern_min_cases.")
@@ -2829,18 +2854,8 @@ def exp_axial_w1(
     # and a caller that patches EXPERIMENT_REQUEST_TIMEOUT would still get 300.
     idle = float(EXPERIMENT_REQUEST_TIMEOUT if request_timeout is None else request_timeout)
     streaming = bool(stream) or experiment_streaming(model)
-    total: float | None = None
     if streaming:
-        if stream_total_timeout_seconds is None:
-            total = max(float(EXPERIMENT_STREAM_TOTAL_TIMEOUT), idle)
-        else:
-            total = float(stream_total_timeout_seconds)
-            if idle > 0 and total <= idle:
-                raise AxialError(
-                    "stream_total_timeout_seconds must be greater than the client timeout. "
-                    "The client timeout is the idle gap between chunks, including the wait "
-                    "for response headers. The total is the elapsed ceiling."
-                )
+        total = resolved_stream_ceiling(idle, stream_total_timeout_seconds)
         apply_experiment_stream(model, True, idle_timeout=idle, total_timeout=total)
         axial_kwargs["axial_request_timeout"] = total
     else:
