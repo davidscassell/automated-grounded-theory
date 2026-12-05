@@ -405,28 +405,54 @@ def record_model_determinism(
     }
 
 
-_EXPERIMENT_STREAM: dict[int, bool] = {}
+def _model_attr(model: Any, name: str, default: Any = None) -> Any:
+    try:
+        return object.__getattribute__(model, name)
+    except Exception:
+        return default
 
 
-def note_experiment_stream(model: Any, enabled: bool) -> None:
-    """Remember whether this experiment client should stream.
+def note_experiment_stream(
+    model: Any,
+    enabled: bool,
+    *,
+    idle_timeout: float | None = None,
+    total_timeout: float | None = None,
+) -> None:
+    """Store the stream flag on the model. It is not keyed by ``id(model)``.
 
-    The default is off. A model that is not registered stays off, so its
-    settings stay the ones ``chat_model_settings`` already recorded.
+    A later object that reuses an id does not inherit the flag. Off clears it.
     """
     if model is None or isinstance(model, str):
         return
-    if enabled:
-        _EXPERIMENT_STREAM[id(model)] = True
-    else:
-        _EXPERIMENT_STREAM.pop(id(model), None)
+    object.__setattr__(model, "_agt_experiment_stream", bool(enabled))
+    if not enabled:
+        return
+    if idle_timeout is not None:
+        object.__setattr__(model, "_agt_stream_idle_timeout", float(idle_timeout))
+    if total_timeout is not None:
+        object.__setattr__(model, "_agt_stream_total_timeout", float(total_timeout))
 
 
 def experiment_streaming(model: Any) -> bool:
-    """True only when this instance was explicitly set to stream."""
+    """True only when this instance itself was set to stream."""
     if model is None or isinstance(model, str):
         return False
-    return _EXPERIMENT_STREAM.get(id(model)) is True
+    return _model_attr(model, "_agt_experiment_stream", False) is True
+
+
+def experiment_stream_idle_timeout(model: Any) -> float | None:
+    value = _model_attr(model, "_agt_stream_idle_timeout", None)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def experiment_stream_total_timeout(model: Any) -> float | None:
+    value = _model_attr(model, "_agt_stream_total_timeout", None)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
 
 
 def chat_model_settings(model: BaseChatModel | str | None) -> dict[str, Any]:
@@ -462,6 +488,9 @@ def chat_model_settings(model: BaseChatModel | str | None) -> dict[str, Any]:
     if experiment_streaming(model):
         settings["stream"] = True
         settings["stream_options"] = {"include_usage": True}
+        total = experiment_stream_total_timeout(model)
+        if total is not None:
+            settings["stream_total_timeout_seconds"] = total
     return settings
 
 

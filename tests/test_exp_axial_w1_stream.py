@@ -89,7 +89,9 @@ def _serve(mode: str, gap: float = 0.0):
                 self.wfile.flush()
                 self.close_connection = True
                 return
-            if mode == "bad_json" and not repair:
+            if mode == "blank" and not repair:
+                text = ""
+            elif mode == "bad_json" and not repair:
                 text = "not json at all"
             else:
                 text = VALID
@@ -131,7 +133,11 @@ def _client(kind: str, base_url: str, timeout: float, stream: bool):
     apply_experiment_sampling(model, seed=4401)
     from automated_grounded_theory.exp_axial_w1 import apply_experiment_stream
 
-    apply_experiment_stream(model, stream)
+    apply_experiment_stream(
+        model,
+        stream,
+        idle_timeout=timeout if stream else None,
+    )
     return model
 
 
@@ -248,8 +254,9 @@ def test_a_mid_stream_disconnect_fails_once_and_is_not_retried(kind):
 
 @pytest.mark.parametrize("kind", ["xai", "openai"])
 def test_a_slow_stream_completes_when_chunks_keep_arriving(kind):
+    """Client idle is 0.35s. The limiter ceiling is 2s. Chunks every 0.2s finish."""
     started = time.perf_counter()
-    hits, _model, metadata, result = _run(kind, "valid", timeout=0.35, runtime_timeout=5, gap=0.2)
+    hits, _model, metadata, result = _run(kind, "valid", timeout=0.35, runtime_timeout=2, gap=0.2)
     elapsed = time.perf_counter() - started
     assert elapsed > 0.35
     assert result["refused"] is False
@@ -271,10 +278,13 @@ def test_stream_off_matches_the_non_streaming_fingerprint_and_request(kind):
     assert streamed_config != plain_config
     assert streamed_config["stream"] is True
     assert streamed_config["stream_options"] == {"include_usage": True}
+    assert streamed_config["stream_total_timeout_seconds"] == 900.0
     assert streamed_config["settings"]["stream"] is True
     assert streamed_config["settings"]["stream_options"] == {"include_usage": True}
+    assert streamed_config["settings"]["stream_total_timeout_seconds"] == 900.0
     assert "stream" not in plain_config
     assert "stream" not in plain_config["settings"]
+    assert "stream_total_timeout_seconds" not in plain_config
     hits, model, metadata, result = _run(kind, "off", stream=False)
     assert result["refused"] is False
     body = hits["bodies"][0]
@@ -304,3 +314,200 @@ def test_stream_off_matches_the_non_streaming_fingerprint_and_request(kind):
     assert _sha(experiment_model_config(build_experiment_model(), timeout=same_timeout, seed=4401)) == _sha(
         experiment_model_config(plain, timeout=same_timeout, seed=4401)
     )
+
+
+@pytest.mark.parametrize("kind", ["xai", "openai"])
+def test_a_blank_streamed_reply_keeps_the_usage_chunk(kind):
+    hits, _model, metadata, _result = _run(kind, "blank")
+    row = metadata["exp_attempt_ledger"][0]
+    assert hits["n"] == len(metadata["exp_attempt_ledger"]) == 1
+    assert row["status"] == "settled"
+    assert row["provider_usage"]["input_tokens"] == 20
+    assert row["provider_usage"]["output_tokens"] == 8
+    assert row["settlement"]["dollars"] == pytest.approx(20 / 1_000_000 * 1.25 + 8 / 1_000_000 * 2.50)
+
+
+def test_the_stream_flag_is_stored_on_the_model_and_does_not_leak():
+    from automated_grounded_theory.backends import experiment_streaming, note_experiment_stream
+
+    first = build_experiment_model(stream=True)
+    second = build_experiment_model(stream=False)
+    assert object.__getattribute__(first, "_agt_experiment_stream") is True
+    assert experiment_streaming(first) is True
+    assert experiment_streaming(second) is False
+    note_experiment_stream(first, False)
+    assert object.__getattribute__(first, "_agt_experiment_stream") is False
+    assert experiment_streaming(first) is False
+    assert experiment_streaming(second) is False
+
+
+def test_streamed_response_format_matches_the_sdk_text():
+    from openai.lib._parsing._completions import type_to_response_format_param
+
+    from automated_grounded_theory.axial import (
+        AxialCounterexampleBatch,
+        AxialProposalBatch,
+        AxialRelationDecisions,
+        ModelSaturationDecision,
+    )
+    from automated_grounded_theory.exp_axial_w1 import _response_format_for
+
+    for schema in (
+        AxialProposalBatch,
+        AxialCounterexampleBatch,
+        AxialRelationDecisions,
+        ModelSaturationDecision,
+    ):
+        sent = _response_format_for(schema, "json_schema", True)
+        expected = type_to_response_format_param(schema)
+        assert json.dumps(sent, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+def _schema_text(body: dict) -> str:
+    name = ((body.get("response_format") or {}).get("json_schema") or {}).get("name")
+    if name == "ModelSaturationDecision":
+        return '{"assessment":"not_saturated","rationale":"Still moving."}'
+    if name == "AxialRelationDecisions":
+        return '{"relationships":[]}'
+    if name == "AxialCounterexampleBatch":
+        return '{"counterexamples":[]}'
+    return VALID
+
+
+def _emit(handler, text: str, *, gap: float, keep_going: float | None) -> None:
+    started = time.perf_counter()
+    pieces = [text[index:index + 8] for index in range(0, len(text), 8)] or [""]
+    while pieces:
+        if keep_going is not None and time.perf_counter() - started > keep_going:
+            return
+        if gap:
+            time.sleep(gap)
+        handler.wfile.write(_event(pieces.pop(0), None, None))
+        handler.wfile.flush()
+    if keep_going is not None:
+        while time.perf_counter() - started < keep_going:
+            time.sleep(gap or 0.05)
+            try:
+                handler.wfile.write(_event("", None, None))
+                handler.wfile.flush()
+            except Exception:
+                return
+        return
+    handler.wfile.write(_event("", "stop", None))
+    handler.wfile.write(_event(None, None, USAGE))
+    handler.wfile.write(b"data: [DONE]\n\n")
+    handler.wfile.flush()
+
+
+def _run_experiment(tmp_path, mode: str, *, idle: float, total: float):
+    from automated_grounded_theory.exp_axial_w1 import exp_axial_w1
+    from tests.test_exp_axial_w1 import _corpus, _history
+
+    source, _quotes = _corpus()
+    history = tmp_path / "examined-history.json"
+    _history(history, [], [])
+    hits = {"n": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length).decode("utf-8", "replace")
+            body = json.loads(raw)
+            hits["n"] += 1
+            first = hits["n"] == 1
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if mode == "silent" and first:
+                time.sleep(1.0)
+                return
+            text = _schema_text(body)
+            if mode == "progress" and first:
+                _emit(self, text, gap=0.2, keep_going=None)
+                return
+            if mode == "ceiling" and first:
+                _emit(self, text, gap=0.05, keep_going=3.0)
+                return
+            _emit(self, text, gap=0.0, keep_going=None)
+
+        def log_message(self, fmt, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    model = _client("xai", f"http://{host}:{port}/v1", idle, True)
+    from automated_grounded_theory.exp_axial_w1 import apply_experiment_stream
+
+    apply_experiment_stream(model, True, idle_timeout=idle, total_timeout=total)
+    force_sdk_max_retries(model, timeout=idle)
+    frozen = startup_fingerprint(
+        source,
+        model,
+        commit="offline-fixture",
+        timeout=configured_timeout(model, idle),
+        seed=4401,
+    )
+    try:
+        report = exp_axial_w1(
+            source,
+            model,
+            history_path=history,
+            frozen_fingerprints=frozen,
+            seed=4401,
+            commit="offline-fixture",
+            decision_mode="llm",
+            interrupt=False,
+            stream=True,
+            stream_total_timeout_seconds=total,
+            request_timeout=idle,
+        )
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+    return hits, report
+
+
+def _sent_rows(report):
+    return [
+        row for row in report["attempt_ledger"]
+        if row.get("status") in {"settled", "failed", "unknown", "timeout"}
+    ]
+
+
+def test_a_progressing_stream_outlasts_the_idle_timeout_inside_exp_axial_w1(tmp_path):
+    """Client timeout and the old runtime timeout are both 0.4s. The total ceiling is 3s."""
+    started = time.perf_counter()
+    hits, report = _run_experiment(tmp_path, "progress", idle=0.4, total=3.0)
+    assert time.perf_counter() - started > 0.4
+    sent = _sent_rows(report)
+    assert hits["n"] == len(sent)
+    assert sent[0]["status"] == "settled"
+    assert sent[0].get("reason") != "provider_error_timeout"
+    assert report.get("reason") != "provider_error_timeout"
+
+
+def test_a_silent_stream_fails_at_the_idle_timeout_inside_exp_axial_w1(tmp_path):
+    started = time.perf_counter()
+    hits, report = _run_experiment(tmp_path, "silent", idle=0.4, total=2.5)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 1.5
+    sent = _sent_rows(report)
+    assert hits["n"] == len(sent) == 1
+    assert sent[0]["status"] == "failed"
+    assert sent[0]["reason"] == "provider_error_timeout"
+    assert report["reason"] == "provider_error_timeout"
+
+
+def test_a_stream_past_the_total_ceiling_fails_as_a_timeout_inside_exp_axial_w1(tmp_path):
+    started = time.perf_counter()
+    hits, report = _run_experiment(tmp_path, "ceiling", idle=0.4, total=1.0)
+    elapsed = time.perf_counter() - started
+    assert elapsed > 0.8
+    assert elapsed < 2.0
+    sent = _sent_rows(report)
+    assert hits["n"] == len(sent) == 1
+    assert sent[0]["status"] == "failed"
+    assert "timeout" in sent[0]["reason"]
+    assert "timeout" in report["reason"]

@@ -25,7 +25,13 @@ from automated_grounded_theory.axial import (
     _KIND_PROMPTS,
     axial_code,
 )
-from automated_grounded_theory.backends import chat_model_settings, describe_model, experiment_streaming
+from automated_grounded_theory.backends import (
+    chat_model_settings,
+    describe_model,
+    experiment_stream_idle_timeout,
+    experiment_stream_total_timeout,
+    experiment_streaming,
+)
 from automated_grounded_theory.batching import estimate_tokens
 from automated_grounded_theory.evaluation_plan import INPUT_USD_PER_MILLION, OUTPUT_USD_PER_MILLION
 from automated_grounded_theory.records import POLICY_VERSION
@@ -61,6 +67,9 @@ LEXICAL_ELIGIBILITY_STATEMENT = (
 EXPERIMENT_MODEL_NAME = "grok-4.20-0309-non-reasoning"
 # Frozen client timeout. The package default for other graphs stays 120.
 EXPERIMENT_REQUEST_TIMEOUT = 300.0
+# Elapsed ceiling for one streamed call. The 300s client timeout is only the
+# idle gap between chunks. This ceiling is what the wall deadline uses.
+EXPERIMENT_STREAM_TOTAL_TIMEOUT = 900.0
 DEFAULT_REQUEST_TIMEOUT = EXPERIMENT_REQUEST_TIMEOUT
 FROZEN_TOKEN_PRICES = {
     "input_usd_per_million": INPUT_USD_PER_MILLION,
@@ -298,18 +307,29 @@ def build_experiment_model(
     timeout: float = EXPERIMENT_REQUEST_TIMEOUT,
     api_key: str = "offline-no-call",
     stream: bool = False,
+    stream_total_timeout_seconds: float | None = None,
 ) -> Any:
     """A real ChatXAI client configured offline. This does not call the API.
 
     ``stream`` defaults to false. The default client and its fingerprint stay
-    the non-streaming client.
+    the non-streaming client. ``timeout`` is the client timeout. On a streamed
+    client it is the idle gap, and ``stream_total_timeout_seconds`` is the
+    elapsed ceiling.
     """
     from langchain_xai import ChatXAI
 
     model = ChatXAI(model=name, api_key=api_key, max_retries=2, timeout=float(timeout))
     force_sdk_max_retries(model, timeout=float(timeout))
     apply_experiment_sampling(model, seed=DEFAULT_SEED)
-    apply_experiment_stream(model, stream)
+    if stream:
+        total = (
+            EXPERIMENT_STREAM_TOTAL_TIMEOUT
+            if stream_total_timeout_seconds is None
+            else float(stream_total_timeout_seconds)
+        )
+        apply_experiment_stream(model, True, idle_timeout=float(timeout), total_timeout=total)
+    else:
+        apply_experiment_stream(model, False)
     return model
 
 
@@ -318,8 +338,9 @@ class _StreamingStructuredRunnable:
 
     The HTTP call is ``stream=true`` with ``stream_options.include_usage``.
     Chunks are assembled into one message. Parsing, repair, and the ledger
-    stay on the existing path. The timeout is the idle gap between chunks,
-    not a cap on a stream that keeps sending.
+    stay on the existing path. The client timeout is the idle gap between
+    chunks. The elapsed cap is ``stream_total_timeout_seconds``, enforced by
+    the caller's wall deadline, not by this idle gap.
     """
 
     def __init__(self, model: Any, schema: Any, include_raw: bool, method: str, strict: Any) -> None:
@@ -388,25 +409,20 @@ def _parse_assembled(message: Any, schema: Any) -> tuple[Any, BaseException | No
 
 
 def _response_format_for(schema: Any, method: str, strict: Any) -> dict[str, Any] | None:
-    """JSON schema for a streaming chat completion.
+    """The response format the non-streaming client sends for this schema.
 
-    A Pydantic class cannot be passed to ``chat.completions.create(stream=True)``.
-    The same converter the non-streaming client uses is applied to a dict so the
-    request still asks for that schema.
+    ``chat.completions.create(stream=True)`` cannot take a Pydantic class.
+    ``type_to_response_format_param`` is the converter that client uses, so
+    the streamed schema text is the same text.
     """
     if method == "json_mode":
         return {"type": "json_object"}
     if method != "json_schema" or schema is None:
         return None
-    from langchain_core.utils.function_calling import convert_to_openai_function
+    from openai.lib._parsing._completions import type_to_response_format_param
 
-    use_strict = True if strict is None else bool(strict)
-    try:
-        function = convert_to_openai_function(schema, strict=use_strict)
-    except Exception:
-        function = convert_to_openai_function(schema, strict=False)
-    function["schema"] = function.pop("parameters")
-    return {"type": "json_schema", "json_schema": function}
+    del strict
+    return dict(type_to_response_format_param(schema))
 
 
 def _async_completions(model: Any) -> Any:
@@ -481,14 +497,17 @@ async def _assemble_streamed_message(
     payload = model._get_request_payload(messages, **extra)
     payload["stream"] = True
     payload["stream_options"] = {"include_usage": True}
-    timeout = configured_timeout(model, None)
-    idle = float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and float(timeout) > 0 else None
-    create_kwargs = dict(payload)
-    if idle is not None:
-        create_kwargs["timeout"] = idle
+    # Do not pass the idle timeout into the SDK client. The caller's wall
+    # deadline arms the socket backstop slightly past the total ceiling.
+    # Shrinking that socket to the idle gap would cut a stream that is still
+    # sending. The idle gap is enforced between chunks below.
+    idle = experiment_stream_idle_timeout(model)
+    if idle is None:
+        found = configured_timeout(model, None)
+        idle = float(found) if isinstance(found, (int, float)) and not isinstance(found, bool) and float(found) > 0 else None
     stream = None
     try:
-        stream = await _async_completions(model).create(**create_kwargs)
+        stream = await _async_completions(model).create(**payload)
     except Exception as exc:
         if provider_failure_reason(exc) is None and not isinstance(exc, (TimeoutError, ConnectionError)):
             raise ConnectionError("The stream did not open.") from exc
@@ -533,18 +552,30 @@ async def _assemble_streamed_message(
     return AIMessage(content="".join(parts), usage_metadata=usage)
 
 
-def apply_experiment_stream(model: Any, enabled: bool = False) -> None:
+def apply_experiment_stream(
+    model: Any,
+    enabled: bool = False,
+    *,
+    idle_timeout: float | None = None,
+    total_timeout: float | None = None,
+) -> None:
     """Turn streaming on or off. Off leaves the model's call path unchanged.
 
     On replaces ``with_structured_output`` with a runner that streams, assembles
-    one message, and returns it for the existing parser. ``max_retries`` is not
-    changed here.
+    one message, and returns it for the existing parser. ``idle_timeout`` is
+    the gap between chunks. ``total_timeout`` is the elapsed ceiling the wall
+    deadline must use. ``max_retries`` is not changed here.
     """
     from automated_grounded_theory.backends import note_experiment_stream
 
     if model is None or isinstance(model, str):
         return
-    note_experiment_stream(model, bool(enabled))
+    note_experiment_stream(
+        model,
+        bool(enabled),
+        idle_timeout=idle_timeout,
+        total_timeout=total_timeout,
+    )
     original = getattr(model, "_agt_structured_output", None)
     if not enabled:
         if original is not None:
@@ -636,6 +667,9 @@ def experiment_model_config(model: Any, *, timeout: float | None, seed: int = DE
     if experiment_streaming(model):
         config["stream"] = True
         config["stream_options"] = {"include_usage": True}
+        total = experiment_stream_total_timeout(model)
+        if total is not None:
+            config["stream_total_timeout_seconds"] = total
     return config
 
 
@@ -2769,6 +2803,8 @@ def exp_axial_w1(
     seed: int = DEFAULT_SEED,
     commit: str | None = None,
     stream: bool = False,
+    stream_total_timeout_seconds: float | None = None,
+    request_timeout: float = EXPERIMENT_REQUEST_TIMEOUT,
     **axial_kwargs: Any,
 ) -> dict[str, Any]:
     """Run the experiment offline against the caller's model.
@@ -2776,16 +2812,38 @@ def exp_axial_w1(
     The default axial entry point is not this function. Focused coding is not
     called. A fingerprint mismatch raises before a model call. ``stream``
     defaults to false. Turning it on changes the model fingerprint.
+
+    ``request_timeout`` is the client timeout. Off stream, it is also the
+    elapsed limit. On stream, it is only the idle gap between chunks, and
+    ``stream_total_timeout_seconds`` is the elapsed limit the wall deadline uses.
     """
     if int(axial_kwargs.get("pattern_min_cases", PATTERN_MIN_CASES) or PATTERN_MIN_CASES) != PATTERN_MIN_CASES:
         raise AxialError("exp-axial-w1 does not change pattern_min_cases.")
     if bool(axial_kwargs.get("one_document_one_respondent", False)):
         raise AxialError("exp-axial-w1 keeps one_document_one_respondent off.")
-    apply_experiment_stream(model, bool(stream) or experiment_streaming(model))
-    sdk_max_retries = force_sdk_max_retries(model, timeout=EXPERIMENT_REQUEST_TIMEOUT)
+    idle = float(request_timeout)
+    streaming = bool(stream) or experiment_streaming(model)
+    total: float | None = None
+    if streaming:
+        total = (
+            EXPERIMENT_STREAM_TOTAL_TIMEOUT
+            if stream_total_timeout_seconds is None
+            else float(stream_total_timeout_seconds)
+        )
+        if idle > 0 and total <= idle:
+            raise AxialError(
+                "stream_total_timeout_seconds must be greater than the client timeout. "
+                "The client timeout is the idle gap between chunks. "
+                "The total is the elapsed ceiling."
+            )
+        apply_experiment_stream(model, True, idle_timeout=idle, total_timeout=total)
+        axial_kwargs["axial_request_timeout"] = total
+    else:
+        apply_experiment_stream(model, False)
+        axial_kwargs["axial_request_timeout"] = idle
+    sdk_max_retries = force_sdk_max_retries(model, timeout=idle)
     sampling = apply_experiment_sampling(model, seed=int(seed))
-    axial_kwargs["axial_request_timeout"] = EXPERIMENT_REQUEST_TIMEOUT
-    run_timeout = configured_timeout(model, EXPERIMENT_REQUEST_TIMEOUT)
+    run_timeout = configured_timeout(model, idle)
     current = startup_fingerprint(source, model, commit=commit, timeout=run_timeout, seed=int(seed))
     mismatched = fingerprint_differences(frozen_fingerprints, current)
     if mismatched:
