@@ -192,6 +192,7 @@ class _RejectingCoder(FakeAxialCoder):
     counter_calls: int = 0
     relation_errors: int = 0
     counter_errors: int = 0
+    proposal_timeouts: int = 0
 
     def proposals(self, body):
         self.proposal_calls += 1
@@ -249,7 +250,7 @@ class _RejectingCoder(FakeAxialCoder):
         if self.mode in {
             "provider_500", "provider_429", "provider_502", "provider_503", "provider_400",
             "provider_timeout", "provider_connection", "provider_at_5", "provider_proposal_11", "relation_error",
-            "counter_500", "counter_503", "counter_connection",
+            "counter_500", "counter_503", "counter_connection", "timeout_then_counter",
         }:
             from langchain_core.runnables import RunnableLambda
 
@@ -278,6 +279,12 @@ class _RejectingCoder(FakeAxialCoder):
                         code = int(parent.mode.rsplit("_", 1)[-1])
                         error = RuntimeError(f"HTTP {code}")
                         error.status_code = code
+                elif parent.mode == "timeout_then_counter" and name == "AxialProposalBatch" and parent.proposal_timeouts == 0:
+                    parent.proposal_timeouts += 1
+                    error = TimeoutError("timed out")
+                elif parent.mode == "timeout_then_counter" and name == "AxialCounterexampleBatch" and parent.counter_errors == 0:
+                    parent.counter_errors += 1
+                    error = TimeoutError("timed out")
                 elif parent.mode == "relation_error" and name == "AxialRelationDecisions" and parent.relation_errors == 0:
                     parent.relation_errors += 1
                     error = RuntimeError("review blew up")
@@ -1161,6 +1168,41 @@ def test_a_reservation_is_not_expenditure_and_a_timeout_is_possible_spend():
     assert metadata["exp_possible_dollars"] > metadata["exp_dollars_spent"]
 
 
+def test_relation_review_output_above_the_heuristic_is_an_overshoot():
+    """321 tokens is the 800-character rationale heuristic, not a schema cap."""
+    from automated_grounded_theory.axial import AxialRelationDecisions
+    from automated_grounded_theory.exp_axial_w1 import (
+        HARD_CAP_USD,
+        KILL_GUARD_USD,
+        STAGE_MAX_OUTPUT,
+        preflight_workload,
+        reserve_attempt,
+        settle_attempt,
+    )
+
+    allowance = STAGE_MAX_OUTPUT["axial_relation_review"]
+    assert allowance == 321
+    rationale = AxialRelationDecisions.model_fields["relationships"].annotation.__args__[0].model_fields["rationale"]
+    assert all(getattr(item, "max_length", None) in {None, 0} for item in rationale.metadata)
+    metadata = {"procedure": {"exp_axial_w1": {"enabled": True, "allowances": {}}}}
+    held = reserve_attempt(metadata, "axial_relation_review", 100, payload_fingerprint="rel")
+    assert held["reservation"]["output_tokens"] == 321
+    settle_attempt(
+        metadata,
+        held["attempt_id"],
+        usage={"input_tokens": 100, "output_tokens": 1055},
+        known=True,
+    )
+    row = metadata["exp_attempt_ledger"][0]
+    assert row["status"] == "settled"
+    assert row["provider_usage"]["output_tokens"] == 1055
+    assert row["overshoot"]["output_tokens"] == 1055 - 321
+    fitted = preflight_workload(8, 4)
+    assert fitted["dollars"] == pytest.approx(0.483707)
+    assert fitted["fits_kill_guard"] is True
+    assert fitted["dollars"] <= KILL_GUARD_USD <= HARD_CAP_USD
+
+
 def test_stored_saturation_review_rebuilds_the_reason_without_model_saturation():
     """The live model_saturation object is not what a stored report keeps."""
     from automated_grounded_theory.exp_axial_w1 import persist_saturation_review, saturation_record
@@ -1655,6 +1697,8 @@ def test_provider_error_settles_possible_spend_and_resume_keeps_it(tmp_path, mod
     )
     assert report["status"] == "incomplete"
     assert report["reason"] == f"provider_error_{code}"
+    if code == "timeout":
+        assert set(report["provider_error_history"][0]) == {"reason", "stage"}
     assert report["provider_max_attempts"] == 1
     assert coder.call_count == 1
     failed = [row for row in report["attempt_ledger"] if row.get("status") == "failed"]
@@ -1762,6 +1806,13 @@ def test_mid_run_provider_error_resumes_and_the_kill_guard_counts_possible_spend
     resumed = exp_axial_w1(source, coder, resuming=True, **common)
     assert resumed["status"] == "completed"
     assert resumed["stop"] == ""
+    meta = resumed["result"].metadata
+    assert meta["status"] == resumed["status"]
+    assert meta["stop"] == resumed["stop"]
+    assert meta["stage_outcomes"]["decision_review"]["status"] == "complete"
+    assert not str(meta["stage_outcomes"]["decision_review"].get("reason") or "").startswith("provider_error")
+    assert resumed["exp_saturation_review"] == resumed["saturation_review"]
+    assert meta.get("exp_saturation_review") == resumed["saturation_review"]
     assert any(item.get("reason") == "provider_error_500" for item in resumed["provider_error_history"])
     restored = [row for row in resumed["attempt_ledger"] if row.get("attempt_id") == attempt_id]
     assert len(restored) == 1
@@ -1914,6 +1965,264 @@ def test_unknown_class_spend_is_null_and_settled_spend_reconciles():
     ) == pytest.approx(0.02115)
 
 
+def test_proposal_and_counterexample_timeouts_finish_on_the_second_resume(tmp_path):
+    """Attempt 1 times out in proposals. Resume 1 times out in counterexamples. Resume 2 finishes.
+
+    The checkpoint status and stop match the report. No stage keeps a provider_error reason.
+    """
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    source, history, frozen = _offline_common(tmp_path)
+    coder = _RejectingCoder(mode="timeout_then_counter")
+    saver = InMemorySaver()
+    common = dict(
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+        checkpointer=saver,
+        thread_id="timeout-then-counter",
+    )
+    stopped = exp_axial_w1(source, coder, **common)
+    assert stopped["status"] == "incomplete"
+    assert stopped["reason"] == "provider_error_timeout"
+    assert stopped["result"].metadata["provider_error_stage"] == "axial_proposal"
+    resumed = exp_axial_w1(source, coder, resuming=True, **common)
+    assert resumed["status"] == "incomplete"
+    assert resumed["reason"] == "provider_error_timeout"
+    assert resumed["result"].metadata["provider_error_stage"] == "axial_counterexample"
+    finished = exp_axial_w1(source, coder, resuming=True, **common)
+    meta = finished["result"].metadata
+    assert finished["status"] == "completed"
+    assert finished["stop"] == ""
+    assert meta["status"] == finished["status"]
+    assert meta["stop"] == finished["stop"]
+    for row in (meta.get("stage_outcomes") or {}).values():
+        if isinstance(row, dict):
+            assert not str(row.get("reason") or "").startswith("provider_error")
+            assert str(row.get("reason") or "") != "review_error"
+    timeouts = [item for item in finished["provider_error_history"] if item.get("reason") == "provider_error_timeout"]
+    assert {item.get("stage") for item in timeouts} >= {"axial_proposal", "axial_counterexample"}
+
+
+def _ceiling_after_timeout(monkeypatch, tmp_path, *, calls=None, tokens=None):
+    """Time out once, then resume into a real coding ceiling."""
+    import automated_grounded_theory.exp_axial_w1 as exp
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    source, history, frozen = _offline_common(tmp_path)
+    coder = _RejectingCoder(mode="provider_timeout")
+    saver = InMemorySaver()
+    common = dict(
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+        checkpointer=saver,
+        thread_id="ceiling-after-timeout",
+    )
+    stopped = exp.exp_axial_w1(source, coder, **common)
+    assert stopped["status"] == "incomplete"
+    assert stopped["reason"] == "provider_error_timeout"
+    real_procedure = exp.apply_experiment_procedure
+    real_axial = exp.axial_code
+
+    def _tight(procedure, spec):
+        procedure = real_procedure(procedure, spec)
+        if calls is not None:
+            procedure["max_axial_review_calls"] = calls
+        if tokens is not None:
+            procedure["max_axial_review_tokens"] = tokens
+        return procedure
+
+    def _axial(*args, **kwargs):
+        if calls is not None:
+            kwargs["max_axial_review_calls"] = calls
+        if tokens is not None:
+            kwargs["max_axial_review_tokens"] = tokens
+        return real_axial(*args, **kwargs)
+
+    monkeypatch.setattr(exp, "apply_experiment_procedure", _tight)
+    monkeypatch.setattr(exp, "axial_code", _axial)
+    # The ceiling change is the resume under test, so the checkpoint check allows it.
+    return exp.exp_axial_w1(source, coder, resuming=True, allow_changes=True, **common)
+
+
+def test_a_resume_into_token_allowance_keeps_that_stop(monkeypatch, tmp_path):
+    resumed = _ceiling_after_timeout(monkeypatch, tmp_path, tokens=1)
+    meta = resumed["result"].metadata
+    assert meta["axial_stop"] == "token_allowance"
+    assert resumed["stop"] == "token_allowance"
+    assert meta["stop"] == "token_allowance"
+    assert meta["stage_outcomes"]["proposals"]["reason"] == "token_allowance"
+
+
+def test_a_resume_into_call_allowance_keeps_that_stop(monkeypatch, tmp_path):
+    resumed = _ceiling_after_timeout(monkeypatch, tmp_path, calls=1)
+    meta = resumed["result"].metadata
+    assert meta["axial_stop"] == "call_allowance"
+    assert resumed["stop"] == "call_allowance"
+    assert meta["stop"] == "call_allowance"
+    assert meta["stage_outcomes"]["proposals"]["reason"] == "call_allowance"
+
+
+def test_axial_code_records_whether_the_idle_timeout_is_enforced():
+    from automated_grounded_theory.axial import axial_code
+
+    source, _quotes = _corpus()
+    enforced = axial_code(
+        source,
+        _RejectingCoder(),
+        seed=4401,
+        interrupt=False,
+        max_axial_review_calls=0,
+        axial_request_timeout=30,
+        idle_timeout=12,
+        idle_timeout_enforced=True,
+        decision_mode="llm",
+    )
+    policy = enforced.metadata["timeout_policy"]
+    assert policy["idle_timeout_enforced"] is True
+    assert policy["idle_timeout_seconds"] == 12
+    assert policy["run_timeout_seconds"] == 30
+    assert policy["idle_timeout_enforcement"] == "stream_gap"
+    plain = axial_code(
+        source,
+        _RejectingCoder(),
+        seed=4401,
+        interrupt=False,
+        max_axial_review_calls=0,
+        axial_request_timeout=30,
+        decision_mode="llm",
+    )
+    assert plain.metadata["timeout_policy"]["idle_timeout_enforced"] is False
+    assert plain.metadata["timeout_policy"]["idle_timeout_enforcement"] == "not_feasible"
+    assert "is not enforced" in plain.metadata["timeout_policy"]["note"]
+
+
+def test_the_export_checkpoint_stores_exp_saturation_review(tmp_path):
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    source, history, frozen = _offline_common(tmp_path)
+    saver = InMemorySaver()
+    report = exp_axial_w1(
+        source,
+        _RejectingCoder(),
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+        checkpointer=saver,
+        thread_id="saturation-checkpoint",
+    )
+    stored = saver.get({"configurable": {"thread_id": "saturation-checkpoint"}})
+    meta = stored["channel_values"]["metadata"]
+    assert meta["exp_saturation_review"] == report["exp_saturation_review"]
+    assert meta["exp_saturation_review"]["assessment"] == "not_saturated"
+
+
+def test_finished_reviews_clear_provider_and_review_errors():
+    from automated_grounded_theory.axial import _note_chunked_review, _note_review_outcome
+
+    review = {
+        "stage_outcomes": {
+            "decision_review": {"required": True, "status": "incomplete", "reason": "review_error"},
+        }
+    }
+    _note_review_outcome(review, audit={"status": "validated"}, parsed={"ok": True})
+    assert review["stage_outcomes"]["decision_review"]["status"] == "complete"
+    assert review["stage_outcomes"]["decision_review"]["reason"] == ""
+    chunk = {
+        "stage_outcomes": {
+            "decision_review": {"required": True, "status": "incomplete", "reason": "provider_error_timeout"},
+        }
+    }
+    _note_chunked_review(chunk, "decision_review", {"complete": True})
+    assert chunk["stage_outcomes"]["decision_review"]["status"] == "complete"
+    assert chunk["stage_outcomes"]["decision_review"]["reason"] == ""
+
+
+def test_each_timeout_diagnostic_call_site_records_its_limit():
+    import asyncio
+    import time
+
+    import httpx
+    from langchain_core.runnables import RunnableLambda
+
+    from automated_grounded_theory.axial import AxialDecisionReviewer, AxialRelationDecisions, AxialRuntime, _structured_call
+    from automated_grounded_theory.backends import note_experiment_stream
+
+    class _Boom:
+        def __init__(self, exc):
+            self.exc = exc
+            self.max_retries = 0
+
+        def with_structured_output(self, schema, **kwargs):
+            exc = self.exc
+
+            def _raise(_messages):
+                raise exc
+
+            return RunnableLambda(_raise)
+
+    def _arm(exc, phase):
+        model = _Boom(exc)
+        note_experiment_stream(model, True, idle_timeout=1, total_timeout=5)
+        object.__setattr__(
+            model,
+            "_agt_stream_clock",
+            {"started": time.perf_counter(), "last_chunk": time.perf_counter(), "phase": phase},
+        )
+        return model
+
+    def _coding(exc, phase):
+        model = _arm(exc, phase)
+        metadata = {"procedure": {"exp_axial_w1": {"enabled": True}}}
+        runtime = AxialRuntime(coder=model, request_timeout=5, provider_max_attempts=1)
+        asyncio.run(
+            _structured_call(
+                runtime,
+                AxialRelationDecisions,
+                [{"role": "user", "content": "hi"}],
+                kind="axial_proposal",
+                metadata=metadata,
+                stage="coding",
+            )
+        )
+        return metadata["provider_error_history"][-1]
+
+    coding_timeout = _coding(TimeoutError("The stream went idle before the choice finished."), "receiving")
+    assert coding_timeout["limit"] == "idle_gap"
+    assert coding_timeout["seconds_since_last_chunk"] >= 0
+    coding_http = _coding(httpx.ReadTimeout("read"), "receiving")
+    assert coding_http["limit"] == "httpx_read"
+
+    def _review(exc, phase):
+        model = _arm(exc, phase)
+        metadata = {"procedure": {"exp_axial_w1": {"enabled": True}}}
+        reviewer = AxialDecisionReviewer(model, max_calls=2, timeout=5, max_tokens=1000, token_budget=1000)
+        asyncio.run(
+            reviewer.decide(
+                {"kind": "axial_relation_review", "relationships": [{"relationship_id": "r"}]},
+                AxialRelationDecisions,
+                metadata,
+            )
+        )
+        return metadata["provider_error_history"][-1]
+
+    reviewed = _review(TimeoutError("timed out after 9s"), "receiving")
+    assert reviewed["limit"] == "stream_ceiling"
+    headers = _review(httpx.ReadTimeout("read"), "response_headers")
+    assert headers["limit"] == "response_headers"
+    assert headers["elapsed_seconds"] >= 0
+
+
 def test_sampling_fingerprint_is_stable_for_the_same_model_object():
     from automated_grounded_theory.exp_axial_w1 import experiment_model_config, startup_fingerprint
 
@@ -1973,6 +2282,8 @@ def test_counterexample_error_resume_keeps_reviews_and_the_allowance(tmp_path, m
     resumed = exp_axial_w1(source, coder, resuming=True, **common)
     assert resumed["status"] == "completed"
     assert resumed["stop"] == ""
+    assert resumed["result"].metadata["status"] == resumed["status"]
+    assert resumed["result"].metadata["stop"] == resumed["stop"]
     assert any(item.get("reason") == reason for item in resumed["provider_error_history"])
     again = [row for row in resumed["attempt_ledger"] if row.get("stage") == "axial_relation_review"]
     assert [row["attempt_id"] for row in again] == [row["attempt_id"] for row in reviews]
@@ -2168,6 +2479,7 @@ def test_fixture_dry_run_pins_accepted_rejected_and_proposed(tmp_path):
     assert sum(1 for row in reviewed if row.get("reviewer_disposition") == "rejected") == 1
     saved = report["saturation_review"]
     assert set(saved) == {"assessment", "rationale"}
+    assert report["exp_saturation_review"] == saved
     assert report["result"].metadata["exp_saturation_review"] == saved
     stored = json.loads(json.dumps({"saturation_review": saved, "attempt_ledger": report["attempt_ledger"]}))
     rebuilt = saturation_record(

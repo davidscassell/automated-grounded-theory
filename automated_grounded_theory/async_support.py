@@ -89,6 +89,7 @@ def timeout_policy(
     node_timeout_seconds: float = 0.0,
     node_timeout_default: bool = True,
     process_isolation: bool = False,
+    idle_timeout_enforced: bool = False,
 ) -> dict[str, Any]:
     """Elapsed run limit and inactivity limit, recorded separately.
 
@@ -119,7 +120,7 @@ def timeout_policy(
     node = float(node_timeout_seconds)
     if node < 0:
         raise ValueError("node_timeout must be zero or more.")
-    return {
+    policy = {
         "run_timeout_seconds": run,
         "run_timeout_kind": "elapsed",
         "idle_timeout_seconds": idle,
@@ -148,6 +149,25 @@ def timeout_policy(
             "call, and these graphs leave it off."
         ),
     }
+    if idle_timeout_enforced:
+        # A streamed call enforces the idle gap. A non-streaming call leaves
+        # the record above unchanged.
+        policy["idle_timeout_enforced"] = True
+        policy["idle_timeout_enforcement"] = "stream_gap"
+        policy["note"] = (
+            "run_timeout_seconds is the elapsed ceiling of one streamed call. "
+            "idle_timeout_seconds is the gap between chunks and the wait for response headers, "
+            "and that gap is enforced. A silence longer than the gap, including before the "
+            "response headers, fails at the idle value. The elapsed ceiling is a separate limit. "
+            "Returning after a timeout means this process stopped waiting. It does not "
+            "prove that the provider request stopped. "
+            "The default node watchdog is that elapsed ceiling times the sequential calls "
+            "in the step, plus two seconds, and is longer than one provider call. "
+            "Cancelling the node or abandoning the provider await does not stop a blocking "
+            "synchronous call. process_isolation is the boundary that can terminate that "
+            "call, and these graphs leave it off."
+        )
+    return policy
 
 
 class ProviderAllowance:

@@ -4570,6 +4570,21 @@ _BUDGET_STOPS = {
 }
 
 
+def _drop_cleared_provider_stage(metadata: dict[str, Any], name: str) -> None:
+    """A finished stage replaces an earlier provider or review error.
+
+    A worse rank would otherwise keep ``incomplete`` / ``provider_error_*``
+    after a resume that completed the stage. The error stays in
+    ``provider_error_history``.
+    """
+    outcomes = dict(metadata.get("stage_outcomes") or {})
+    current = outcomes.get(name) if isinstance(outcomes.get(name), Mapping) else {}
+    reason = str(current.get("reason") or "")
+    if reason.startswith("provider_error") or reason == "review_error":
+        outcomes.pop(name, None)
+        metadata["stage_outcomes"] = outcomes
+
+
 def _note_stage(metadata: dict[str, Any], name: str, *, required: bool, status: str, reason: str = "") -> None:
     """Record one stage. A later worse outcome replaces a better one."""
     outcomes = dict(metadata.get("stage_outcomes") or {})
@@ -4588,6 +4603,7 @@ def _note_review_outcome(metadata: dict[str, Any], *, audit: Mapping[str, Any] |
     reason = str(metadata.get("decision_stop") or (audit or {}).get("reason") or "")
     status_name = str((audit or {}).get("status") or "")
     if status_name == "validated" or parsed:
+        _drop_cleared_provider_stage(metadata, "decision_review")
         _note_stage(metadata, "decision_review", required=True, status="complete")
         return
     if reason in _BUDGET_STOPS or status_name == "omitted":
@@ -4860,11 +4876,21 @@ async def _structured_call(
             allowance_stage=stage,
             call_audits=audits,
         )
-    except TimeoutError:
-        from automated_grounded_theory.exp_axial_w1 import _experiment_spec, record_provider_failure
+    except TimeoutError as exc:
+        from automated_grounded_theory.exp_axial_w1 import (
+            _experiment_spec,
+            record_provider_failure,
+            timeout_diagnostic,
+        )
 
         if _experiment_spec(metadata) is not None:
-            record_provider_failure(metadata, attempt_id if tracked else "", "provider_error_timeout", stage=ledger_stage)
+            record_provider_failure(
+                metadata,
+                attempt_id if tracked else "",
+                "provider_error_timeout",
+                stage=ledger_stage,
+                detail=timeout_diagnostic(runtime.coder, exc),
+            )
             return {
                 "refused": True,
                 "unparsed": False,
@@ -4914,7 +4940,15 @@ async def _structured_call(
         code = provider_error_code(exc)
         if reason is None or (_experiment_spec(metadata) is None and code not in {429, 500}):
             raise
-        record_provider_failure(metadata, attempt_id if tracked else "", reason, stage=ledger_stage)
+        from automated_grounded_theory.exp_axial_w1 import timeout_diagnostic
+
+        record_provider_failure(
+            metadata,
+            attempt_id if tracked else "",
+            reason,
+            stage=ledger_stage,
+            detail=timeout_diagnostic(runtime.coder, exc),
+        )
         return {
             "refused": True,
             "unparsed": False,
@@ -7098,6 +7132,7 @@ def _relation_review_payload(rows: Sequence[Mapping[str, Any]], *, chunk_index: 
 def _note_chunked_review(metadata: dict[str, Any], name: str, report: Mapping[str, Any], *, required: bool = True) -> None:
     """A chunked review is complete only when every item was in a validated chunk."""
     if report.get("complete"):
+        _drop_cleared_provider_stage(metadata, name)
         _note_stage(metadata, name, required=required, status="complete")
         return
     stops = [str(item) for item in (report.get("stop_reasons") or []) if str(item)]
@@ -8867,6 +8902,61 @@ def _saturation_checkpoint(runtime: AxialRuntime):
     return saturation_checkpoint
 
 
+def _clear_stale_provider_reasons(metadata: dict[str, Any]) -> None:
+    """A cleared provider error is not a stage reason once the run has moved on.
+
+    This covers proposals, counterexamples, and decision review. A live
+    ``axial_stop`` or an open relation review keeps the reason.
+    """
+    if str(metadata.get("axial_stop") or "").startswith("provider_error"):
+        return
+    if metadata.get("relation_review_incomplete"):
+        return
+    outcomes = dict(metadata.get("stage_outcomes") or {})
+    changed = False
+    for name, row in outcomes.items():
+        if not isinstance(row, Mapping):
+            continue
+        reason = str(row.get("reason") or "")
+        if not reason.startswith("provider_error") and reason != "review_error":
+            continue
+        updated = dict(row)
+        if str(updated.get("status") or "") == "incomplete":
+            updated["status"] = "budget_limited"
+        if str(updated.get("status") or "") == "budget_limited":
+            updated["reason"] = "budget_limited"
+        else:
+            updated["reason"] = ""
+        outcomes[name] = updated
+        changed = True
+    if changed:
+        metadata["stage_outcomes"] = outcomes
+
+
+def _match_finished_report(metadata: dict[str, Any]) -> None:
+    """A finished resume uses the report's status and stop.
+
+    At the 302e088 report, that pair is ``completed`` and an empty stop. The
+    coding ceiling can still be on a stage. It is not promoted to the run stop
+    after a provider error was cleared.
+    """
+    history = [item for item in (metadata.get("provider_error_history") or []) if isinstance(item, Mapping)]
+    if not history:
+        return
+    axial_stop = str(metadata.get("axial_stop") or "")
+    if axial_stop.startswith("provider_error"):
+        return
+    # A live coding ceiling or dollar guard is the run stop. A leftover
+    # budget_limited stage with an empty axial_stop is not.
+    if axial_stop in _BUDGET_STOPS or axial_stop in {"kill_guard", "hard_cap"}:
+        metadata["stop"] = axial_stop
+        return
+    if metadata.get("relation_review_incomplete") or metadata.get("relation_unreviewed_rows"):
+        return
+    metadata["status"] = "completed"
+    metadata["stop"] = ""
+
+
 def _apply_run_status(metadata: dict[str, Any]) -> None:
     """Graph completion is not analytical coverage.
 
@@ -8892,6 +8982,7 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
             metadata["analytical_coverage"] = "partial"
             metadata["stop"] = axial_stop or str(metadata.get("relation_review_incomplete") or "")
             return
+        _clear_stale_provider_reasons(metadata)
     metadata["graph_finished"] = True
     required = [
         row for row in (metadata.get("stage_outcomes") or {}).values()
@@ -8910,6 +9001,8 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
         metadata["complete"] = False
         metadata["analytical_coverage"] = "budget_limited"
         metadata["stop"] = str(limited[0].get("reason") or metadata.get("axial_stop") or "budget_limited")
+        if _experiment_spec(metadata) is not None:
+            _match_finished_report(metadata)
         return
     accounting = metadata.get("pair_accounting") or {}
     remaining = int(accounting.get("remaining_count") or 0)
@@ -8928,6 +9021,8 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
         metadata["complete"] = False
         metadata["analytical_coverage"] = "budget_limited"
         metadata["stop"] = analytical_stop or "budget_limited"
+        if _experiment_spec(metadata) is not None:
+            _match_finished_report(metadata)
         return
     unreviewed = metadata.get("relation_unreviewed_rows") or []
     if _experiment_spec(metadata) is not None and unreviewed:
@@ -8941,6 +9036,8 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
     metadata["analytical_coverage"] = "complete"
     if _experiment_spec(metadata) is not None and str(metadata.get("stop") or "").startswith("provider_error"):
         metadata["stop"] = ""
+    if _experiment_spec(metadata) is not None:
+        _match_finished_report(metadata)
     metadata.setdefault("stop", "")
 
 
@@ -8949,6 +9046,10 @@ def _export_node(runtime_output: dict):
         metadata = dict(state.get("metadata") or {})
         _apply_run_status(metadata)
         metadata["saturation_judgment"] = None
+        from automated_grounded_theory.exp_axial_w1 import _experiment_spec, persist_saturation_review
+
+        if _experiment_spec(metadata) is not None:
+            persist_saturation_review(metadata)
         _finalize_proposal_lineage(metadata, state.get("relationships") or [])
         _assign_multi_document_statuses(metadata, close=True)
         _attach_run_accounting(metadata, state)
@@ -12899,11 +13000,21 @@ class AxialDecisionReviewer:
             else:
                 metadata["decision_tokens_used"] = tokens + estimate
             return parsed, audit
-        except TimeoutError:
-            from automated_grounded_theory.exp_axial_w1 import _experiment_spec, record_provider_failure
+        except TimeoutError as exc:
+            from automated_grounded_theory.exp_axial_w1 import (
+                _experiment_spec,
+                record_provider_failure,
+                timeout_diagnostic,
+            )
 
             if _experiment_spec(metadata) is not None:
-                record_provider_failure(metadata, attempt_id if tracked else "", "provider_error_timeout", stage=guard_stage)
+                record_provider_failure(
+                    metadata,
+                    attempt_id if tracked else "",
+                    "provider_error_timeout",
+                    stage=guard_stage,
+                    detail=timeout_diagnostic(self.model, exc),
+                )
                 audit.update(status="error", reason="provider_error_timeout", needs_review=True, flagged=True)
                 return None, audit
             if tracked:
@@ -12926,7 +13037,15 @@ class AxialDecisionReviewer:
             reason = provider_failure_reason(exc)
             code = provider_error_code(exc)
             if reason is not None and (_experiment_spec(metadata) is not None or code in {429, 500}):
-                record_provider_failure(metadata, attempt_id if tracked else "", reason, stage=guard_stage)
+                from automated_grounded_theory.exp_axial_w1 import timeout_diagnostic
+
+                record_provider_failure(
+                    metadata,
+                    attempt_id if tracked else "",
+                    reason,
+                    stage=guard_stage,
+                    detail=timeout_diagnostic(self.model, exc),
+                )
                 audit.update(status="error", reason=reason, needs_review=True, flagged=True)
                 return None, audit
             if tracked and _experiment_spec(metadata) is not None:
@@ -13097,6 +13216,7 @@ async def aaxial_code(
     provider_max_attempts: int = 1,
     retry_backoff: float = 0.5,
     idle_timeout: float | None = None,
+    idle_timeout_enforced: bool = False,
     node_timeout: float | None = None,
     checkpoint_path: str | Path | None = None,
     durability: str = "async",
@@ -13256,6 +13376,7 @@ async def aaxial_code(
             idle_timeout_seconds=idle_timeout,
             node_timeout_seconds=runtime.step_timeout,
             node_timeout_default=node_timeout is None,
+            idle_timeout_enforced=bool(idle_timeout_enforced),
         )
     except ValueError as exc:
         raise AxialError(str(exc)) from exc
