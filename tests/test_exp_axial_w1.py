@@ -1161,6 +1161,41 @@ def test_a_reservation_is_not_expenditure_and_a_timeout_is_possible_spend():
     assert metadata["exp_possible_dollars"] > metadata["exp_dollars_spent"]
 
 
+def test_relation_review_output_above_the_heuristic_is_an_overshoot():
+    """321 tokens is the 800-character rationale heuristic, not a schema cap."""
+    from automated_grounded_theory.axial import AxialRelationDecisions
+    from automated_grounded_theory.exp_axial_w1 import (
+        HARD_CAP_USD,
+        KILL_GUARD_USD,
+        STAGE_MAX_OUTPUT,
+        preflight_workload,
+        reserve_attempt,
+        settle_attempt,
+    )
+
+    allowance = STAGE_MAX_OUTPUT["axial_relation_review"]
+    assert allowance == 321
+    rationale = AxialRelationDecisions.model_fields["relationships"].annotation.__args__[0].model_fields["rationale"]
+    assert all(getattr(item, "max_length", None) in {None, 0} for item in rationale.metadata)
+    metadata = {"procedure": {"exp_axial_w1": {"enabled": True, "allowances": {}}}, "exp_attempt_ledger": []}
+    held = reserve_attempt(metadata, "axial_relation_review", 100, payload_fingerprint="rel")
+    assert held["reservation"]["output_tokens"] == 321
+    settle_attempt(
+        metadata,
+        held["attempt_id"],
+        usage={"input_tokens": 100, "output_tokens": 1055},
+        known=True,
+    )
+    row = metadata["exp_attempt_ledger"][0]
+    assert row["status"] == "settled"
+    assert row["provider_usage"]["output_tokens"] == 1055
+    assert row["overshoot"]["output_tokens"] == 1055 - 321
+    fitted = preflight_workload(8, 4)
+    assert fitted["dollars"] == pytest.approx(0.483707)
+    assert fitted["fits_kill_guard"] is True
+    assert fitted["dollars"] <= KILL_GUARD_USD <= HARD_CAP_USD
+
+
 def test_stored_saturation_review_rebuilds_the_reason_without_model_saturation():
     """The live model_saturation object is not what a stored report keeps."""
     from automated_grounded_theory.exp_axial_w1 import persist_saturation_review, saturation_record
@@ -1655,6 +1690,8 @@ def test_provider_error_settles_possible_spend_and_resume_keeps_it(tmp_path, mod
     )
     assert report["status"] == "incomplete"
     assert report["reason"] == f"provider_error_{code}"
+    if code == "timeout":
+        assert set(report["provider_error_history"][0]) == {"reason", "stage"}
     assert report["provider_max_attempts"] == 1
     assert coder.call_count == 1
     failed = [row for row in report["attempt_ledger"] if row.get("status") == "failed"]
@@ -1761,7 +1798,14 @@ def test_mid_run_provider_error_resumes_and_the_kill_guard_counts_possible_spend
     assert any(row["status"] == "provider_stopped" for row in stopped["pair_outcomes"])
     resumed = exp_axial_w1(source, coder, resuming=True, **common)
     assert resumed["status"] == "completed"
-    assert resumed["stop"] == ""
+    meta = resumed["result"].metadata
+    assert meta["status"] != "incomplete"
+    assert not str(meta.get("stop") or "").startswith("provider_error")
+    assert resumed["stop"] == meta["stop"]
+    assert meta["stage_outcomes"]["decision_review"]["status"] == "complete"
+    assert not str(meta["stage_outcomes"]["decision_review"].get("reason") or "").startswith("provider_error")
+    assert resumed["exp_saturation_review"] == resumed["saturation_review"]
+    assert meta.get("exp_saturation_review") == resumed["saturation_review"]
     assert any(item.get("reason") == "provider_error_500" for item in resumed["provider_error_history"])
     restored = [row for row in resumed["attempt_ledger"] if row.get("attempt_id") == attempt_id]
     assert len(restored) == 1
@@ -1972,7 +2016,9 @@ def test_counterexample_error_resume_keeps_reviews_and_the_allowance(tmp_path, m
     assert all(verdicts.values())
     resumed = exp_axial_w1(source, coder, resuming=True, **common)
     assert resumed["status"] == "completed"
-    assert resumed["stop"] == ""
+    assert resumed["stop"] == resumed["result"].metadata["stop"]
+    assert not str(resumed["stop"]).startswith("provider_error")
+    assert resumed["result"].metadata["status"] != "incomplete"
     assert any(item.get("reason") == reason for item in resumed["provider_error_history"])
     again = [row for row in resumed["attempt_ledger"] if row.get("stage") == "axial_relation_review"]
     assert [row["attempt_id"] for row in again] == [row["attempt_id"] for row in reviews]
@@ -2168,6 +2214,7 @@ def test_fixture_dry_run_pins_accepted_rejected_and_proposed(tmp_path):
     assert sum(1 for row in reviewed if row.get("reviewer_disposition") == "rejected") == 1
     saved = report["saturation_review"]
     assert set(saved) == {"assessment", "rationale"}
+    assert report["exp_saturation_review"] == saved
     assert report["result"].metadata["exp_saturation_review"] == saved
     stored = json.loads(json.dumps({"saturation_review": saved, "attempt_ledger": report["attempt_ledger"]}))
     rebuilt = saturation_record(

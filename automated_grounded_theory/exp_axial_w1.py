@@ -525,13 +525,41 @@ async def _assemble_streamed_message(
     if idle is None:
         found = configured_timeout(model, None)
         idle = float(found) if isinstance(found, (int, float)) and not isinstance(found, bool) and float(found) > 0 else None
+    started = time.perf_counter()
+    last_chunk: float | None = None
+
+    def _clock(phase: str) -> None:
+        object.__setattr__(
+            model,
+            "_agt_stream_clock",
+            {"started": started, "last_chunk": last_chunk, "phase": phase},
+        )
+
+    def _stamp(exc: BaseException, limit: str) -> BaseException:
+        now = time.perf_counter()
+        _clock(limit)
+        try:
+            exc._agt_timeout_detail = {
+                "limit": limit,
+                "elapsed_seconds": round(now - started, 6),
+                "seconds_since_last_chunk": None if last_chunk is None else round(now - last_chunk, 6),
+            }
+        except Exception:
+            pass
+        return exc
+
+    _clock("response_headers")
     create_kwargs = dict(payload)
     if idle is not None and idle > 0:
         create_kwargs["timeout"] = idle
     stream = None
+    from automated_grounded_theory.async_support import is_timeout
+
     try:
         stream = await _async_completions(model).create(**create_kwargs)
     except Exception as exc:
+        if is_timeout(exc):
+            _stamp(exc, "response_headers")
         if provider_failure_reason(exc) is None and not isinstance(exc, (TimeoutError, ConnectionError)):
             raise ConnectionError("The stream did not open.") from exc
         raise
@@ -549,11 +577,17 @@ async def _assemble_streamed_message(
             except StopAsyncIteration:
                 break
             except TimeoutError as exc:
-                raise TimeoutError("The stream went idle before the choice finished.") from exc
+                raised = TimeoutError("The stream went idle before the choice finished.")
+                _stamp(raised, "idle_gap")
+                raise raised from exc
             except Exception as exc:
-                if provider_failure_reason(exc) is None and not isinstance(exc, (TimeoutError, ConnectionError)):
+                if is_timeout(exc):
+                    _stamp(exc, "httpx_read")
+                elif provider_failure_reason(exc) is None and not isinstance(exc, (TimeoutError, ConnectionError)):
                     raise ConnectionError("The stream disconnected.") from exc
                 raise
+            last_chunk = time.perf_counter()
+            _clock("receiving")
             piece = _chunk_text(chunk)
             if piece:
                 parts.append(piece)
@@ -1821,11 +1855,61 @@ def provider_failure_reason(exc: BaseException) -> str | None:
     return None
 
 
-def record_provider_failure(metadata: dict[str, Any], attempt_id: str, reason: str, *, stage: str) -> None:
+def timeout_diagnostic(model: Any, exc: BaseException) -> dict[str, Any] | None:
+    """Which streamed limit fired. None keeps a non-stream history entry unchanged."""
+    if not experiment_streaming(model):
+        return None
+    detail = getattr(exc, "_agt_timeout_detail", None)
+    if isinstance(detail, Mapping):
+        return {
+            "limit": str(detail.get("limit") or ""),
+            "elapsed_seconds": detail.get("elapsed_seconds"),
+            "seconds_since_last_chunk": detail.get("seconds_since_last_chunk"),
+        }
+    from automated_grounded_theory.async_support import is_timeout
+
+    if not is_timeout(exc):
+        return None
+    clock = None
+    try:
+        clock = object.__getattribute__(model, "_agt_stream_clock")
+    except Exception:
+        clock = None
+    if not isinstance(clock, Mapping):
+        return None
+    now = time.perf_counter()
+    started = clock.get("started")
+    last = clock.get("last_chunk")
+    text = str(exc)
+    if text.startswith("timed out after"):
+        limit = "stream_ceiling"
+    elif "went idle" in text:
+        limit = "idle_gap"
+    elif str(clock.get("phase") or "") == "response_headers":
+        limit = "response_headers"
+    else:
+        limit = "httpx_read"
+    return {
+        "limit": limit,
+        "elapsed_seconds": None if started is None else round(now - float(started), 6),
+        "seconds_since_last_chunk": None if last is None else round(now - float(last), 6),
+    }
+
+
+def record_provider_failure(
+    metadata: dict[str, Any],
+    attempt_id: str,
+    reason: str,
+    *,
+    stage: str,
+    detail: Mapping[str, Any] | None = None,
+) -> None:
     """Settle the open attempt as failed possible spend and keep the stop.
 
     The reservation stays possible spend. Provider usage stays null. The
     history keeps the reason after a later resume clears the current stop.
+    A streamed timeout may add the limit, the elapsed time, and the seconds
+    since the last chunk. Without that detail the entry stays reason and stage.
     """
     if attempt_id:
         settle_attempt(metadata, attempt_id, known=False, failed=True)
@@ -1834,7 +1918,12 @@ def record_provider_failure(metadata: dict[str, Any], attempt_id: str, reason: s
             row["reason"] = reason
             row["spend"] = "unknown/possible"
     history = [item for item in (metadata.get("provider_error_history") or []) if isinstance(item, dict)]
-    history.append({"reason": reason, "stage": stage})
+    entry: dict[str, Any] = {"reason": reason, "stage": stage}
+    if detail:
+        entry["limit"] = detail.get("limit")
+        entry["elapsed_seconds"] = detail.get("elapsed_seconds")
+        entry["seconds_since_last_chunk"] = detail.get("seconds_since_last_chunk")
+    history.append(entry)
     metadata["provider_error_history"] = history
     metadata["provider_error_stage"] = stage
     metadata["axial_stop"] = reason
@@ -2858,6 +2947,8 @@ def exp_axial_w1(
         total = resolved_stream_ceiling(idle, stream_total_timeout_seconds)
         apply_experiment_stream(model, True, idle_timeout=idle, total_timeout=total)
         axial_kwargs["axial_request_timeout"] = total
+        axial_kwargs["idle_timeout"] = idle
+        axial_kwargs["idle_timeout_enforced"] = True
     else:
         apply_experiment_stream(model, False)
         axial_kwargs["axial_request_timeout"] = idle
@@ -3082,6 +3173,7 @@ def exp_axial_w1(
         "counterexamples": overall_detail,
         "core": _core_record(),
         "saturation_review": saturation_review,
+        "exp_saturation_review": saturation_review,
         "saturation": saturation_record(
             metadata,
             ledger,

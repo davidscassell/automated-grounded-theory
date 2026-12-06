@@ -528,7 +528,7 @@ def test_a_silence_before_response_headers_fails_at_the_create_idle_timeout():
     apply_experiment_stream(model, True, idle_timeout=0.3, total_timeout=5)
     started = time.perf_counter()
     try:
-        with pytest.raises(Exception):
+        with pytest.raises(Exception) as caught:
             asyncio.run(
                 _assemble_streamed_message(
                     model,
@@ -539,6 +539,13 @@ def test_a_silence_before_response_headers_fails_at_the_create_idle_timeout():
                 )
             )
         assert time.perf_counter() - started < 0.7
+        err = caught.value
+        detail = getattr(err, "_agt_timeout_detail", None)
+        if detail is None and err.__cause__ is not None:
+            detail = getattr(err.__cause__, "_agt_timeout_detail", None)
+        assert detail["limit"] == "response_headers"
+        assert detail["seconds_since_last_chunk"] is None
+        assert detail["elapsed_seconds"] < 0.7
     finally:
         server.shutdown()
         thread.join(timeout=2)
@@ -846,3 +853,154 @@ def test_a_stream_past_the_total_ceiling_fails_as_a_timeout_inside_exp_axial_w1(
     assert sent[0]["status"] == "failed"
     assert "timeout" in sent[0]["reason"]
     assert "timeout" in report["reason"]
+
+
+def test_a_streamed_timeout_policy_says_the_idle_gap_is_enforced():
+    from automated_grounded_theory.async_support import timeout_policy
+
+    plain = timeout_policy(run_timeout_seconds=300, idle_timeout_seconds=None, node_timeout_seconds=302)
+    assert plain["idle_timeout_enforced"] is False
+    assert plain["idle_timeout_enforcement"] == "not_feasible"
+    assert "is not enforced" in plain["note"]
+    streamed = timeout_policy(
+        run_timeout_seconds=900,
+        idle_timeout_seconds=300,
+        node_timeout_seconds=902,
+        idle_timeout_enforced=True,
+    )
+    assert streamed["run_timeout_seconds"] == 900
+    assert streamed["idle_timeout_seconds"] == 300
+    assert streamed["idle_timeout_enforced"] is True
+    assert streamed["idle_timeout_enforcement"] == "stream_gap"
+    assert "gap is enforced" in streamed["note"]
+    assert "is not enforced" not in streamed["note"]
+
+
+def test_a_streamed_run_passes_the_enforced_idle_gap(monkeypatch, tmp_path):
+    import automated_grounded_theory.exp_axial_w1 as exp
+    from tests.test_exp_axial_w1 import _corpus, _history
+
+    monkeypatch.setattr(exp, "fingerprint_differences", lambda frozen, current: [])
+    source, _quotes = _corpus()
+    history = tmp_path / "examined-history.json"
+    _history(history, [], [])
+    captured = {}
+
+    def _stop(source_arg, model, *args, **kwargs):
+        del source_arg, model, args
+        captured.update(kwargs)
+        raise exp.AxialError("stopped before the model call")
+
+    monkeypatch.setattr(exp, "axial_code", _stop)
+    model = ChatXAI(model="grok-4.20-0309-non-reasoning", api_key="dummy", timeout=11, max_retries=0)
+    with pytest.raises(exp.AxialError, match="stopped before the model call"):
+        exp.exp_axial_w1(
+            source,
+            model,
+            history_path=history,
+            frozen_fingerprints={},
+            commit="offline-fixture",
+            stream=True,
+            request_timeout=300,
+            stream_total_timeout_seconds=900,
+        )
+    assert captured["axial_request_timeout"] == 900
+    assert captured["idle_timeout"] == 300
+    assert captured["idle_timeout_enforced"] is True
+    captured.clear()
+    plain = ChatXAI(model="grok-4.20-0309-non-reasoning", api_key="dummy", timeout=11, max_retries=0)
+    with pytest.raises(exp.AxialError, match="stopped before the model call"):
+        exp.exp_axial_w1(
+            source,
+            plain,
+            history_path=history,
+            frozen_fingerprints={},
+            commit="offline-fixture",
+            stream=False,
+        )
+    assert captured["axial_request_timeout"] == 300
+    assert "idle_timeout_enforced" not in captured
+
+
+def test_stream_timeout_history_names_the_limit_and_the_clocks():
+    import automated_grounded_theory.exp_axial_w1 as exp
+
+    class _Model:
+        def _get_request_payload(self, messages, **extra):
+            del messages, extra
+            return {"model": "offline", "messages": []}
+
+    from automated_grounded_theory.backends import note_experiment_stream
+
+    model = _Model()
+    note_experiment_stream(model, True, idle_timeout=0.25, total_timeout=2)
+
+    class _Chunk:
+        def __init__(self, text):
+            self.choices = [type("Choice", (), {"delta": type("Delta", (), {"content": text})(), "finish_reason": None})()]
+            self.usage = None
+
+    class _ReadTimeout(Exception):
+        pass
+
+    class _Iterator:
+        def __init__(self, fail):
+            self.fail = fail
+            self.sent = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self.sent:
+                self.sent = True
+                return _Chunk("hi")
+            raise self.fail
+
+        async def close(self):
+            return None
+
+    class _Completions:
+        def __init__(self, fail):
+            self.fail = fail
+
+        async def create(self, **kwargs):
+            assert kwargs.get("timeout") == 0.25
+            return _Iterator(self.fail)
+
+    class _Client:
+        def __init__(self, fail):
+            self.chat = type("Chat", (), {"completions": _Completions(fail)})()
+
+    model.root_async_client = _Client(_ReadTimeout("read timed out"))
+    with pytest.raises(_ReadTimeout) as caught:
+        asyncio.run(exp._assemble_streamed_message(model, [], schema=None, method="json_mode", strict=None))
+    detail = caught.value._agt_timeout_detail
+    assert detail["limit"] == "httpx_read"
+    assert detail["elapsed_seconds"] >= 0
+    assert detail["seconds_since_last_chunk"] is not None
+    assert detail["seconds_since_last_chunk"] >= 0
+
+    ceiling = TimeoutError("timed out after 2s")
+    found = exp.timeout_diagnostic(model, ceiling)
+    assert found["limit"] == "stream_ceiling"
+    assert found["seconds_since_last_chunk"] is not None
+
+    class _Plain:
+        pass
+
+    assert exp.timeout_diagnostic(_Plain(), TimeoutError("timed out")) is None
+    metadata = {"procedure": {"exp_axial_w1": {"enabled": True}}}
+    exp.record_provider_failure(metadata, "", "provider_error_timeout", stage="axial_proposal")
+    assert set(metadata["provider_error_history"][0]) == {"reason", "stage"}
+    exp.record_provider_failure(
+        metadata,
+        "",
+        "provider_error_timeout",
+        stage="axial_proposal",
+        detail=found,
+    )
+    recorded = metadata["provider_error_history"][-1]
+    assert recorded["limit"] == "stream_ceiling"
+    assert "elapsed_seconds" in recorded
+    assert "seconds_since_last_chunk" in recorded
