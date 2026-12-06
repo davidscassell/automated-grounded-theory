@@ -2047,6 +2047,130 @@ def _ledger_rows(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [row for row in rows if isinstance(row, dict)]
 
 
+# ``budget`` is the spelling older checkpoints used for candidates left unsearched.
+LEGACY_UNSEARCHED_COUNTEREXAMPLE_STOP = "budget"
+COUNTEREXAMPLE_BUDGET_STOP = "counterexample_budget"
+_UNSEARCHED_COUNTEREXAMPLE_LABELS = {LEGACY_UNSEARCHED_COUNTEREXAMPLE_STOP, COUNTEREXAMPLE_BUDGET_STOP}
+_CODING_CEILING_STOPS = {"token_allowance", "call_allowance", "request_budget"}
+_DOLLAR_GUARD_STOPS = {"kill_guard", "hard_cap"}
+
+
+def persisted_relation_review_output_cap(resolved: int) -> int | None:
+    """Store a completion cap only when it raises the relation-review reservation.
+
+    321 is the library heuristic. Omitting the field keeps a no-cap experiment
+    spec aligned with the graph from before the field existed. A stored 321 is
+    still accepted by ``stage_output_allowance`` and reserves the same figure.
+    """
+    heuristic = int(STAGE_MAX_OUTPUT["axial_relation_review"])
+    number = int(resolved)
+    if number == heuristic:
+        return None
+    return number
+
+
+def _rename_legacy_unsearched_label(row: Any) -> None:
+    if isinstance(row, dict) and row.get("no_call_reason") == LEGACY_UNSEARCHED_COUNTEREXAMPLE_STOP:
+        row["no_call_reason"] = COUNTEREXAMPLE_BUDGET_STOP
+
+
+def rename_legacy_unsearched_counterexample_budget(
+    metadata: Mapping[str, Any],
+    relationships: Sequence[Any] | None = None,
+) -> None:
+    """Spell the unsearched-candidate label as ``counterexample_budget``.
+
+    Older checkpoints used ``budget``. That word is not a dollar or call stop.
+    The search itself is unchanged. Package runs that are not this experiment
+    keep the old spelling.
+    """
+    if isinstance(metadata, dict):
+        relevance = metadata.get("axial_counterexample_relevance")
+        if isinstance(relevance, dict):
+            _rename_legacy_unsearched_label(relevance)
+            by_relationship = relevance.get("by_relationship")
+            if isinstance(by_relationship, dict):
+                for row in by_relationship.values():
+                    _rename_legacy_unsearched_label(row)
+        outcomes = metadata.get("stage_outcomes")
+        if isinstance(outcomes, dict):
+            stage = outcomes.get("counterexamples")
+            if isinstance(stage, dict) and stage.get("reason") == LEGACY_UNSEARCHED_COUNTEREXAMPLE_STOP:
+                stage["reason"] = COUNTEREXAMPLE_BUDGET_STOP
+    for row in relationships or []:
+        if isinstance(row, dict):
+            _rename_legacy_unsearched_label(row.get("negative_case_search_record"))
+
+
+def _unsearched_counterexample_candidates(metadata: Mapping[str, Any]) -> bool:
+    relevance = metadata.get("axial_counterexample_relevance")
+    if isinstance(relevance, Mapping) and str(relevance.get("no_call_reason") or "") in _UNSEARCHED_COUNTEREXAMPLE_LABELS:
+        return True
+    outcomes = metadata.get("stage_outcomes")
+    stage = outcomes.get("counterexamples") if isinstance(outcomes, Mapping) else None
+    return isinstance(stage, Mapping) and str(stage.get("reason") or "") in _UNSEARCHED_COUNTEREXAMPLE_LABELS
+
+
+def _ledger_dollar_guard(metadata: Mapping[str, Any]) -> str:
+    for row in reversed(_ledger_rows(metadata)):
+        reason = str(row.get("reason") or "")
+        if str(row.get("status") or "") == "budget_blocked" and reason in _DOLLAR_GUARD_STOPS:
+            return reason
+    return ""
+
+
+def _run_terminal(status: str, stop: str, complete: bool, stop_detail: str) -> dict[str, Any]:
+    return {"status": status, "stop": stop, "complete": complete, "stop_detail": stop_detail}
+
+
+def experiment_run_status(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Status and stop shared by the experiment report and the graph checkpoint.
+
+    ``completed`` means the round finished. ``complete`` is true. ``stop`` is
+    empty, or ``counterexample_budget`` when plausible counterexample
+    candidates were left unsearched. That label is not a dollar or call stop.
+    A finish after a cleared provider error keeps an empty stop: a leftover
+    stage is not copied onto the run. The stage reason still names
+    ``counterexample_budget`` when candidates were left.
+
+    ``budget_limited`` means a live coding ceiling stopped the run. ``complete``
+    is false. ``stop`` is ``token_allowance``, ``call_allowance``, or
+    ``request_budget``.
+
+    ``incomplete`` means a provider error, unreviewed relations, ``kill_guard``,
+    or ``hard_cap``. ``complete`` is false. A later human saturation decision
+    closes a round that already recorded a dollar-guard block, so that round
+    stays ``completed``.
+
+    ``budget`` on an older checkpoint is the same unsearched-candidate fact as
+    ``counterexample_budget``.
+    """
+    rename_legacy_unsearched_counterexample_budget(metadata)
+    axial_stop = str(metadata.get("axial_stop") or "")
+    relation_incomplete = str(metadata.get("relation_review_incomplete") or "")
+    unreviewed = metadata.get("relation_unreviewed_rows") or []
+    history = [item for item in (metadata.get("provider_error_history") or []) if isinstance(item, Mapping)]
+    human_closed = isinstance(metadata.get("researcher_saturation"), Mapping)
+    if axial_stop.startswith("provider_error") or relation_incomplete or unreviewed:
+        stop = axial_stop or relation_incomplete or str(metadata.get("decision_stop") or "") or "unreviewed_relations"
+        detail = "provider_error" if str(stop).startswith("provider_error") else "unreviewed_relations"
+        if str(stop) == "review_error":
+            detail = "provider_error"
+        return _run_terminal("incomplete", stop, False, detail)
+    if axial_stop in _DOLLAR_GUARD_STOPS:
+        return _run_terminal("incomplete", axial_stop, False, "dollar_guard")
+    if axial_stop in _CODING_CEILING_STOPS:
+        return _run_terminal("budget_limited", axial_stop, False, "coding_ceiling")
+    guard = "" if human_closed else _ledger_dollar_guard(metadata)
+    if guard:
+        return _run_terminal("incomplete", guard, False, "dollar_guard")
+    if history and not axial_stop:
+        return _run_terminal("completed", "", True, "")
+    if _unsearched_counterexample_candidates(metadata):
+        return _run_terminal("completed", COUNTEREXAMPLE_BUDGET_STOP, True, "unsearched_counterexample_candidates")
+    return _run_terminal("completed", "", True, "")
+
+
 def _ledger_figures(rows: Sequence[Mapping[str, Any]]) -> tuple[float, float, float, bool]:
     """Known expenditure, possible exposure, unresolved reservations, and unknown flag.
 
@@ -3073,7 +3197,9 @@ def exp_axial_w1(
     )
     universe_n = len(category_ids)
     draw = select_unexamined_draw(evidence, history["examined_pairs"], seed=int(seed))
-    relation_cap = resolve_relation_review_output_cap(configured_completion_cap(model))
+    relation_cap = persisted_relation_review_output_cap(
+        resolve_relation_review_output_cap(configured_completion_cap(model))
+    )
     reduction = reduce_scope(
         token_prices,
         core_candidates=universe_n,
@@ -3162,8 +3288,9 @@ def exp_axial_w1(
             "Provider retries and the chat model's max_retries are 0. "
             "Quote-copy retries and schema repairs are dispatched through the accounted pool."
         ),
-        "relation_review_output_cap": relation_cap,
     }
+    if relation_cap is not None:
+        spec["relation_review_output_cap"] = relation_cap
     axial_kwargs.pop("provider_max_attempts", None)
     started = time.perf_counter()
     result = axial_code(
@@ -3322,36 +3449,22 @@ def exp_axial_w1(
     report["metrics"] = metrics
     report["relation_review"] = review
     report["allowance_accounting"] = experiment_allowance_report(metadata, list(result.prompt_log or []))
-    axial_stop = str(metadata.get("axial_stop") or "")
-    relation_incomplete = str(metadata.get("relation_review_incomplete") or "")
-    unreviewed = metadata.get("relation_unreviewed_rows") or []
     history = [item for item in (metadata.get("provider_error_history") or []) if isinstance(item, dict)]
     if result.interrupted:
-        final_status = "interrupted"
-    elif axial_stop.startswith("provider_error") or axial_stop in {"kill_guard", "hard_cap"} or relation_incomplete or unreviewed:
-        final_status = "incomplete"
+        report["status"] = "interrupted"
+        report["stop"] = str(metadata.get("stop") or "")
+        report["complete"] = False
+        report["stop_detail"] = ""
     else:
-        final_status = "completed"
-    guard_reason = next(
-        (
-            str(row.get("reason") or "")
-            for row in reversed(ledger)
-            if str(row.get("status") or "") == "budget_blocked" and str(row.get("reason") or "") in {"kill_guard", "hard_cap"}
-        ),
-        "",
-    )
-    # A guard stop is incomplete. A later human saturation decision can close the round.
-    if final_status == "completed" and guard_reason and not isinstance(metadata.get("researcher_saturation"), Mapping):
-        final_status = "incomplete"
-    if final_status == "completed":
-        final_stop = "" if str(metadata.get("stop") or "").startswith("provider_error") else str(metadata.get("stop") or "")
-    else:
-        final_stop = axial_stop or relation_incomplete or guard_reason or str(metadata.get("stop") or "")
-    report["status"] = final_status
-    report["stop"] = final_stop
+        rename_legacy_unsearched_counterexample_budget(metadata, relationships)
+        terminal = experiment_run_status(metadata)
+        report["status"] = terminal["status"]
+        report["stop"] = terminal["stop"]
+        report["complete"] = terminal["complete"]
+        report["stop_detail"] = terminal["stop_detail"]
+        if terminal["status"] == "incomplete" and terminal["stop"]:
+            report["reason"] = terminal["stop"]
     report["provider_error_history"] = history
-    if final_status == "incomplete" and final_stop:
-        report["reason"] = final_stop
     if measured["dollars"] is not None:
         report["new_spend"]["dollars"] = measured["dollars"]
         report["new_spend"]["input_tokens"] = measured["input_tokens"]

@@ -1345,6 +1345,158 @@ def test_schema_repair_keeps_the_repaired_stage_output_allowance():
     assert relation["output_allowance"] == 2048
 
 
+def test_a_relation_review_schema_repair_through_structured_call_reserves_the_cap():
+    """Dropping allowance_stage at _structured_call would price the proposal heuristic."""
+    import asyncio
+
+    from langchain_core.runnables import RunnableLambda
+
+    from automated_grounded_theory.axial import AxialRelationDecisions, AxialRuntime, _structured_call
+    from automated_grounded_theory.exp_axial_w1 import STAGE_MAX_OUTPUT
+
+    class _Timeout:
+        max_retries = 0
+
+        def with_structured_output(self, schema, **kwargs):
+            def _raise(_messages):
+                raise TimeoutError("repair timed out")
+
+            return RunnableLambda(_raise)
+
+    metadata = {"procedure": {"exp_axial_w1": {"enabled": True, "relation_review_output_cap": 2048}}}
+    runtime = AxialRuntime(coder=_Timeout(), request_timeout=5, provider_max_attempts=1)
+    asyncio.run(
+        _structured_call(
+            runtime,
+            AxialRelationDecisions,
+            [{"role": "user", "content": "repair the relation review"}],
+            kind="schema_repair",
+            repairs_kind="axial_relation_review",
+            metadata=metadata,
+            stage="coding",
+            attempt_repair=False,
+        )
+    )
+    row = metadata["exp_attempt_ledger"][-1]
+    assert row["stage"] == "schema_repair"
+    assert row["output_allowance"] == 2048
+    assert row["reservation"]["output_tokens"] == 2048
+    assert row["output_allowance"] != STAGE_MAX_OUTPUT["schema_repair"]
+
+
+def _experiment_metadata(**extra):
+    metadata = {
+        "procedure": {"exp_axial_w1": {"enabled": True, "allowances": {}}},
+        "axial_stop": "",
+        "stage_outcomes": {},
+    }
+    metadata.update(extra)
+    return metadata
+
+
+def test_the_checkpoint_and_the_report_share_one_status_rule():
+    """completed, budget_limited, and incomplete are one rule on both surfaces."""
+    from automated_grounded_theory.axial import _apply_run_status
+    from automated_grounded_theory.exp_axial_w1 import COUNTEREXAMPLE_BUDGET_STOP, experiment_run_status
+
+    def agreed(metadata):
+        _apply_run_status(metadata)
+        terminal = experiment_run_status(metadata)
+        assert metadata["status"] == terminal["status"]
+        assert metadata["stop"] == terminal["stop"]
+        assert metadata["complete"] is terminal["complete"]
+        assert metadata["stop_detail"] == terminal["stop_detail"]
+        return metadata
+
+    clean = agreed(_experiment_metadata(
+        stage_outcomes={"counterexamples": {"required": True, "status": "budget_limited", "reason": "budget"}},
+        axial_counterexample_relevance={
+            "no_call_reason": "budget",
+            "plausible_candidates": 33,
+            "attempted": 12,
+            "remaining_candidates": 21,
+        },
+    ))
+    assert clean["status"] == "completed"
+    assert clean["complete"] is True
+    assert clean["stop"] == COUNTEREXAMPLE_BUDGET_STOP
+    assert clean["stop_detail"] == "unsearched_counterexample_candidates"
+    assert clean["stage_outcomes"]["counterexamples"]["reason"] == COUNTEREXAMPLE_BUDGET_STOP
+    assert clean["stop"] not in {"budget", "token_allowance", "call_allowance", "kill_guard", "hard_cap"}
+
+    resumed = agreed(_experiment_metadata(
+        provider_error_history=[{"reason": "provider_error_timeout", "stage": "axial_proposal"}],
+        stage_outcomes={"counterexamples": {"required": True, "status": "budget_limited", "reason": "budget"}},
+        axial_counterexample_relevance={"no_call_reason": "budget", "remaining_candidates": 4},
+    ))
+    assert resumed["status"] == "completed"
+    assert resumed["stop"] == ""
+    assert resumed["complete"] is True
+    assert resumed["stage_outcomes"]["counterexamples"]["reason"] == COUNTEREXAMPLE_BUDGET_STOP
+
+    for ceiling in ("token_allowance", "call_allowance"):
+        limited = agreed(_experiment_metadata(
+            axial_stop=ceiling,
+            provider_error_history=[{"reason": "provider_error_timeout", "stage": "axial_proposal"}],
+            stage_outcomes={"proposals": {"required": True, "status": "budget_limited", "reason": ceiling}},
+        ))
+        assert limited["status"] == "budget_limited"
+        assert limited["stop"] == ceiling
+        assert limited["complete"] is False
+        assert limited["stop_detail"] == "coding_ceiling"
+
+    for guard in ("kill_guard", "hard_cap"):
+        blocked = agreed(_experiment_metadata(
+            axial_stop=guard,
+            stage_outcomes={"counterexamples": {"required": True, "status": "budget_limited", "reason": "budget"}},
+            axial_counterexample_relevance={"no_call_reason": "budget", "remaining_candidates": 3},
+        ))
+        assert blocked["status"] == "incomplete"
+        assert blocked["stop"] == guard
+        assert blocked["complete"] is False
+        assert blocked["stop_detail"] == "dollar_guard"
+        assert blocked["stop"] != COUNTEREXAMPLE_BUDGET_STOP
+
+    from_ledger = agreed(_experiment_metadata(
+        exp_attempt_ledger=[{"stage": "axial_saturation_review", "status": "budget_blocked", "reason": "hard_cap"}],
+    ))
+    assert from_ledger["status"] == "incomplete"
+    assert from_ledger["stop"] == "hard_cap"
+    assert from_ledger["stop_detail"] == "dollar_guard"
+
+    closed = agreed(_experiment_metadata(
+        researcher_saturation={"decision": "not_saturated", "rationale": "Another document could add a code.", "actor": "human"},
+        exp_attempt_ledger=[{"stage": "axial_counterexample", "status": "budget_blocked", "reason": "kill_guard"}],
+        stage_outcomes={"counterexamples": {"required": True, "status": "budget_limited", "reason": "budget"}},
+        axial_counterexample_relevance={"no_call_reason": "budget", "remaining_candidates": 2},
+    ))
+    assert closed["status"] == "completed"
+    assert closed["stop"] == COUNTEREXAMPLE_BUDGET_STOP
+    assert closed["complete"] is True
+
+
+def test_a_package_run_keeps_the_unsearched_candidate_label():
+    from automated_grounded_theory.axial import _apply_run_status
+
+    metadata = {
+        "stage_outcomes": {"counterexamples": {"required": True, "status": "budget_limited", "reason": "budget"}},
+        "axial_counterexample_relevance": {"no_call_reason": "budget", "remaining_candidates": 3},
+    }
+    _apply_run_status(metadata)
+    assert metadata["status"] == "budget_limited"
+    assert metadata["stop"] == "budget"
+    assert metadata["complete"] is False
+    assert metadata["stage_outcomes"]["counterexamples"]["reason"] == "budget"
+    assert metadata["axial_counterexample_relevance"]["no_call_reason"] == "budget"
+
+
+def test_no_completion_cap_omits_the_relation_review_output_field():
+    from automated_grounded_theory.exp_axial_w1 import persisted_relation_review_output_cap
+
+    assert persisted_relation_review_output_cap(321) is None
+    assert persisted_relation_review_output_cap(2048) == 2048
+
+
 def test_relation_review_output_above_the_heuristic_is_an_overshoot():
     """321 tokens is the 800-character rationale heuristic, not a schema cap."""
     from automated_grounded_theory.axial import AxialRelationDecisions
@@ -1842,6 +1994,43 @@ def _offline_common(tmp_path):
     _history(history, [], [])
     frozen = json.loads(Path("tests/fixtures/exp_axial_w1_freeze.json").read_text(encoding="utf-8"))
     return source, history, frozen
+
+
+def test_a_clean_stub_run_agrees_on_status_and_names_unsearched_candidates(tmp_path):
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    source, history, frozen = _offline_common(tmp_path)
+    saver = InMemorySaver()
+    report = exp_axial_w1(
+        source,
+        _RejectingCoder(),
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+        checkpointer=saver,
+        thread_id="clean-status",
+    )
+    stored = saver.get({"configurable": {"thread_id": "clean-status"}})
+    checkpoint = stored["channel_values"]["metadata"]
+    meta = report["result"].metadata
+    assert report["status"] == meta["status"] == checkpoint["status"]
+    assert report["stop"] == meta["stop"] == checkpoint["stop"]
+    assert report["complete"] is meta["complete"] is checkpoint["complete"]
+    assert report["stop_detail"] == meta["stop_detail"] == checkpoint["stop_detail"]
+    assert "relation_review_output_cap" not in meta["procedure"]["exp_axial_w1"]
+    relevance = meta.get("axial_counterexample_relevance") or {}
+    assert int(relevance.get("remaining_candidates") or 0) > 0
+    assert int(relevance.get("attempted") or 0) == 12
+    assert report["status"] == "completed"
+    assert report["complete"] is True
+    assert report["stop"] == "counterexample_budget"
+    assert report["stop_detail"] == "unsearched_counterexample_candidates"
+    assert relevance.get("no_call_reason") == "counterexample_budget"
+    assert meta["stage_outcomes"]["counterexamples"]["status"] == "budget_limited"
+    assert meta["stage_outcomes"]["counterexamples"]["reason"] == "counterexample_budget"
 
 
 @pytest.mark.parametrize("mode,code", [
