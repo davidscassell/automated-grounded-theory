@@ -7984,6 +7984,12 @@ def _counterexample_node(runtime: AxialRuntime):
         metadata["axial_counterexample_relevance"]["relevance_rate"] = relevance_rate
         metadata["axial_counterexample_relevance"]["relevance"] = relevance_label
         relevance_record = metadata["axial_counterexample_relevance"]
+        experiment_spec = procedure.get("exp_axial_w1") if isinstance(procedure.get("exp_axial_w1"), Mapping) else None
+        unsearched_reason = (
+            "counterexample_budget"
+            if isinstance(experiment_spec, Mapping) and experiment_spec.get("enabled")
+            else "budget"
+        )
         by_relationship = relevance_record.get("by_relationship") if isinstance(relevance_record.get("by_relationship"), dict) else {}
         research_attempted = 0
         for row in by_relationship.values():
@@ -8000,7 +8006,7 @@ def _counterexample_node(runtime: AxialRuntime):
             row["attempted"] = attempted
             row["remaining"] = max(0, plausible_n - attempted)
             if plausible_n and row["remaining"]:
-                row["no_call_reason"] = "budget"
+                row["no_call_reason"] = unsearched_reason
             research_attempted += attempted
         plausible_total = int(relevance_record.get("plausible_candidates") or 0)
         relevance_record["attempted"] = research_attempted
@@ -8014,7 +8020,7 @@ def _counterexample_node(runtime: AxialRuntime):
             row_remaining += int(public.get("remaining") or 0)
         relevance_record["remaining_candidates"] = row_remaining
         if row_remaining:
-            relevance_record["no_call_reason"] = "budget"
+            relevance_record["no_call_reason"] = unsearched_reason
         elif plausible_total and research_attempted >= plausible_total:
             relevance_record["no_call_reason"] = None
         _note_counterexample_accounting(relevance_record, logs, judgments)
@@ -8052,7 +8058,7 @@ def _counterexample_node(runtime: AxialRuntime):
         elif pending and proposals_done.get("status") == "complete":
             _note_stage(metadata, "counterexamples", required=True, status="budget_limited", reason=counter_stop or "call_allowance")
         elif stats.get("no_call_reason") == "budget" or int(metadata["axial_counterexample_relevance"].get("remaining_candidates") or 0) > 0:
-            _note_stage(metadata, "counterexamples", required=True, status="budget_limited", reason="budget")
+            _note_stage(metadata, "counterexamples", required=True, status="budget_limited", reason=unsearched_reason)
         else:
             no_search = made == 0 or (bool(judged) and relevant == 0)
             if no_search and (counter_required or relationships):
@@ -8957,6 +8963,27 @@ def _match_finished_report(metadata: dict[str, Any]) -> None:
     metadata["stop"] = ""
 
 
+def _publish_experiment_status(metadata: dict[str, Any]) -> None:
+    """Write the experiment report's status and stop onto the checkpoint.
+
+    A graph timeout stays ``incomplete``. Runs that are not exp-axial-w1 are
+    left on the package status.
+    """
+    if metadata.get("stop") == "timeout" or (
+        metadata.get("status") == "incomplete" and metadata.get("stop") == "timeout"
+    ):
+        return
+    from automated_grounded_theory.exp_axial_w1 import _experiment_spec, experiment_run_status
+
+    if _experiment_spec(metadata) is None:
+        return
+    terminal = experiment_run_status(metadata)
+    metadata["status"] = terminal["status"]
+    metadata["stop"] = terminal["stop"]
+    metadata["complete"] = terminal["complete"]
+    metadata["stop_detail"] = terminal["stop_detail"]
+
+
 def _apply_run_status(metadata: dict[str, Any]) -> None:
     """Graph completion is not analytical coverage.
 
@@ -8970,6 +8997,7 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
         metadata["complete"] = False
         metadata["graph_finished"] = True
         metadata["analytical_coverage"] = "incomplete"
+        _publish_experiment_status(metadata)
         return
     from automated_grounded_theory.exp_axial_w1 import _experiment_spec
 
@@ -8981,6 +9009,7 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
             metadata["graph_finished"] = True
             metadata["analytical_coverage"] = "partial"
             metadata["stop"] = axial_stop or str(metadata.get("relation_review_incomplete") or "")
+            _publish_experiment_status(metadata)
             return
         _clear_stale_provider_reasons(metadata)
     metadata["graph_finished"] = True
@@ -8995,6 +9024,7 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
         metadata["complete"] = False
         metadata["analytical_coverage"] = "partial"
         metadata["stop"] = str(failed[0].get("reason") or metadata.get("axial_stop") or "schema_unparsed")
+        _publish_experiment_status(metadata)
         return
     if limited:
         metadata["status"] = "budget_limited"
@@ -9003,6 +9033,7 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
         metadata["stop"] = str(limited[0].get("reason") or metadata.get("axial_stop") or "budget_limited")
         if _experiment_spec(metadata) is not None:
             _match_finished_report(metadata)
+        _publish_experiment_status(metadata)
         return
     accounting = metadata.get("pair_accounting") or {}
     remaining = int(accounting.get("remaining_count") or 0)
@@ -9015,6 +9046,7 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
         metadata["complete"] = False
         metadata["analytical_coverage"] = "partial"
         metadata["stop"] = analytical_stop or "schema_unparsed"
+        _publish_experiment_status(metadata)
         return
     if remaining > 0 or analytical_stop in _BUDGET_STOPS:
         metadata["status"] = "budget_limited"
@@ -9023,6 +9055,7 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
         metadata["stop"] = analytical_stop or "budget_limited"
         if _experiment_spec(metadata) is not None:
             _match_finished_report(metadata)
+        _publish_experiment_status(metadata)
         return
     unreviewed = metadata.get("relation_unreviewed_rows") or []
     if _experiment_spec(metadata) is not None and unreviewed:
@@ -9030,6 +9063,7 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
         metadata["complete"] = False
         metadata["analytical_coverage"] = "partial"
         metadata["stop"] = str(metadata.get("relation_review_incomplete") or metadata.get("decision_stop") or "unreviewed_relations")
+        _publish_experiment_status(metadata)
         return
     metadata["status"] = "complete"
     metadata["complete"] = True
@@ -9039,6 +9073,7 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
     if _experiment_spec(metadata) is not None:
         _match_finished_report(metadata)
     metadata.setdefault("stop", "")
+    _publish_experiment_status(metadata)
 
 
 def _export_node(runtime_output: dict):
@@ -9046,9 +9081,14 @@ def _export_node(runtime_output: dict):
         metadata = dict(state.get("metadata") or {})
         _apply_run_status(metadata)
         metadata["saturation_judgment"] = None
-        from automated_grounded_theory.exp_axial_w1 import _experiment_spec, persist_saturation_review
+        from automated_grounded_theory.exp_axial_w1 import (
+            _experiment_spec,
+            persist_saturation_review,
+            rename_legacy_unsearched_counterexample_budget,
+        )
 
         if _experiment_spec(metadata) is not None:
+            rename_legacy_unsearched_counterexample_budget(metadata, state.get("relationships"))
             persist_saturation_review(metadata)
         _finalize_proposal_lineage(metadata, state.get("relationships") or [])
         _assign_multi_document_statuses(metadata, close=True)
