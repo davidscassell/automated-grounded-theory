@@ -855,6 +855,87 @@ def test_a_stream_past_the_total_ceiling_fails_as_a_timeout_inside_exp_axial_w1(
     assert "timeout" in report["reason"]
 
 
+def test_wait_for_labels_an_idle_gap_after_a_chunk():
+    """The library wait between chunks is the idle_gap limit, not the ceiling."""
+    import automated_grounded_theory.exp_axial_w1 as exp
+    from automated_grounded_theory.backends import note_experiment_stream
+
+    class _Chunk:
+        def __init__(self):
+            self.choices = [type("Choice", (), {"delta": type("Delta", (), {"content": "x"})(), "finish_reason": None})()]
+            self.usage = None
+
+    class _Iterator:
+        def __init__(self):
+            self.n = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            self.n += 1
+            if self.n == 1:
+                return _Chunk()
+            await asyncio.sleep(2)
+            return _Chunk()
+
+        async def close(self):
+            return None
+
+    class _Model:
+        def _get_request_payload(self, messages, **extra):
+            del messages, extra
+            return {"model": "offline", "messages": []}
+
+        root_async_client = None
+
+    model = _Model()
+    note_experiment_stream(model, True, idle_timeout=0.2, total_timeout=5)
+    model.root_async_client = type("Client", (), {
+        "chat": type("Chat", (), {"completions": type("Completions", (), {
+            "create": staticmethod(lambda **kwargs: _Iterator()),
+        })()})(),
+    })()
+
+    async def _create_and_read():
+        return await exp._assemble_streamed_message(model, [], schema=None, method="json_mode", strict=None)
+
+    # create() must be async. Replace the staticmethod with a coroutine.
+    class _Completions:
+        async def create(self, **kwargs):
+            assert kwargs.get("timeout") == 0.2
+            return _Iterator()
+
+    model.root_async_client.chat.completions = _Completions()
+    started = time.perf_counter()
+    with pytest.raises(TimeoutError) as caught:
+        asyncio.run(_create_and_read())
+    assert time.perf_counter() - started < 1
+    detail = caught.value._agt_timeout_detail
+    assert detail["limit"] == "idle_gap"
+    assert detail["seconds_since_last_chunk"] >= 0.15
+    assert detail["elapsed_seconds"] < 1
+
+
+def test_timeout_diagnostic_fallback_labels():
+    import automated_grounded_theory.exp_axial_w1 as exp
+    from automated_grounded_theory.backends import note_experiment_stream
+
+    class _Model:
+        pass
+
+    model = _Model()
+    note_experiment_stream(model, True, idle_timeout=1, total_timeout=5)
+    object.__setattr__(model, "_agt_stream_clock", {"started": time.perf_counter(), "last_chunk": None, "phase": "response_headers"})
+    assert exp.timeout_diagnostic(model, TimeoutError("timed out"))["limit"] == "response_headers"
+    object.__setattr__(model, "_agt_stream_clock", {"started": time.perf_counter(), "last_chunk": time.perf_counter(), "phase": "receiving"})
+    assert exp.timeout_diagnostic(model, TimeoutError("timed out after 5s"))["limit"] == "stream_ceiling"
+    assert exp.timeout_diagnostic(model, TimeoutError("The stream went idle before the choice finished."))["limit"] == "idle_gap"
+    assert exp.timeout_diagnostic(model, type("ReadTimeout", (Exception,), {})("read"))["limit"] == "httpx_read"
+    plain = _Model()
+    assert exp.timeout_diagnostic(plain, TimeoutError("timed out after 1s")) is None
+
+
 def test_a_streamed_timeout_policy_says_the_idle_gap_is_enforced():
     from automated_grounded_theory.async_support import timeout_policy
 

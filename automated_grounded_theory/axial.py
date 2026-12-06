@@ -8902,6 +8902,55 @@ def _saturation_checkpoint(runtime: AxialRuntime):
     return saturation_checkpoint
 
 
+def _clear_stale_provider_reasons(metadata: dict[str, Any]) -> None:
+    """A cleared provider error is not a stage reason once the run has moved on.
+
+    This covers proposals, counterexamples, and decision review. A live
+    ``axial_stop`` or an open relation review keeps the reason.
+    """
+    if str(metadata.get("axial_stop") or "").startswith("provider_error"):
+        return
+    if metadata.get("relation_review_incomplete"):
+        return
+    outcomes = dict(metadata.get("stage_outcomes") or {})
+    changed = False
+    for name, row in outcomes.items():
+        if not isinstance(row, Mapping):
+            continue
+        reason = str(row.get("reason") or "")
+        if not reason.startswith("provider_error") and reason != "review_error":
+            continue
+        updated = dict(row)
+        if str(updated.get("status") or "") == "incomplete":
+            updated["status"] = "budget_limited"
+        if str(updated.get("status") or "") == "budget_limited":
+            updated["reason"] = "budget_limited"
+        else:
+            updated["reason"] = ""
+        outcomes[name] = updated
+        changed = True
+    if changed:
+        metadata["stage_outcomes"] = outcomes
+
+
+def _match_finished_report(metadata: dict[str, Any]) -> None:
+    """A finished resume uses the report's status and stop.
+
+    At the 302e088 report, that pair is ``completed`` and an empty stop. The
+    coding ceiling can still be on a stage. It is not promoted to the run stop
+    after a provider error was cleared.
+    """
+    history = [item for item in (metadata.get("provider_error_history") or []) if isinstance(item, Mapping)]
+    if not history:
+        return
+    if str(metadata.get("axial_stop") or "").startswith("provider_error"):
+        return
+    if metadata.get("relation_review_incomplete") or metadata.get("relation_unreviewed_rows"):
+        return
+    metadata["status"] = "completed"
+    metadata["stop"] = ""
+
+
 def _apply_run_status(metadata: dict[str, Any]) -> None:
     """Graph completion is not analytical coverage.
 
@@ -8927,6 +8976,7 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
             metadata["analytical_coverage"] = "partial"
             metadata["stop"] = axial_stop or str(metadata.get("relation_review_incomplete") or "")
             return
+        _clear_stale_provider_reasons(metadata)
     metadata["graph_finished"] = True
     required = [
         row for row in (metadata.get("stage_outcomes") or {}).values()
@@ -8945,6 +8995,8 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
         metadata["complete"] = False
         metadata["analytical_coverage"] = "budget_limited"
         metadata["stop"] = str(limited[0].get("reason") or metadata.get("axial_stop") or "budget_limited")
+        if _experiment_spec(metadata) is not None:
+            _match_finished_report(metadata)
         return
     accounting = metadata.get("pair_accounting") or {}
     remaining = int(accounting.get("remaining_count") or 0)
@@ -8963,6 +9015,8 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
         metadata["complete"] = False
         metadata["analytical_coverage"] = "budget_limited"
         metadata["stop"] = analytical_stop or "budget_limited"
+        if _experiment_spec(metadata) is not None:
+            _match_finished_report(metadata)
         return
     unreviewed = metadata.get("relation_unreviewed_rows") or []
     if _experiment_spec(metadata) is not None and unreviewed:
@@ -8976,6 +9030,8 @@ def _apply_run_status(metadata: dict[str, Any]) -> None:
     metadata["analytical_coverage"] = "complete"
     if _experiment_spec(metadata) is not None and str(metadata.get("stop") or "").startswith("provider_error"):
         metadata["stop"] = ""
+    if _experiment_spec(metadata) is not None:
+        _match_finished_report(metadata)
     metadata.setdefault("stop", "")
 
 
