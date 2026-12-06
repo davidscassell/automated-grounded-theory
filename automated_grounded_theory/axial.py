@@ -8943,7 +8943,13 @@ def _match_finished_report(metadata: dict[str, Any]) -> None:
     history = [item for item in (metadata.get("provider_error_history") or []) if isinstance(item, Mapping)]
     if not history:
         return
-    if str(metadata.get("axial_stop") or "").startswith("provider_error"):
+    axial_stop = str(metadata.get("axial_stop") or "")
+    if axial_stop.startswith("provider_error"):
+        return
+    # A live coding ceiling or dollar guard is the run stop. A leftover
+    # budget_limited stage with an empty axial_stop is not.
+    if axial_stop in _BUDGET_STOPS or axial_stop in {"kill_guard", "hard_cap"}:
+        metadata["stop"] = axial_stop
         return
     if metadata.get("relation_review_incomplete") or metadata.get("relation_unreviewed_rows"):
         return

@@ -1168,6 +1168,41 @@ def test_a_reservation_is_not_expenditure_and_a_timeout_is_possible_spend():
     assert metadata["exp_possible_dollars"] > metadata["exp_dollars_spent"]
 
 
+def test_relation_review_output_above_the_heuristic_is_an_overshoot():
+    """321 tokens is the 800-character rationale heuristic, not a schema cap."""
+    from automated_grounded_theory.axial import AxialRelationDecisions
+    from automated_grounded_theory.exp_axial_w1 import (
+        HARD_CAP_USD,
+        KILL_GUARD_USD,
+        STAGE_MAX_OUTPUT,
+        preflight_workload,
+        reserve_attempt,
+        settle_attempt,
+    )
+
+    allowance = STAGE_MAX_OUTPUT["axial_relation_review"]
+    assert allowance == 321
+    rationale = AxialRelationDecisions.model_fields["relationships"].annotation.__args__[0].model_fields["rationale"]
+    assert all(getattr(item, "max_length", None) in {None, 0} for item in rationale.metadata)
+    metadata = {"procedure": {"exp_axial_w1": {"enabled": True, "allowances": {}}}}
+    held = reserve_attempt(metadata, "axial_relation_review", 100, payload_fingerprint="rel")
+    assert held["reservation"]["output_tokens"] == 321
+    settle_attempt(
+        metadata,
+        held["attempt_id"],
+        usage={"input_tokens": 100, "output_tokens": 1055},
+        known=True,
+    )
+    row = metadata["exp_attempt_ledger"][0]
+    assert row["status"] == "settled"
+    assert row["provider_usage"]["output_tokens"] == 1055
+    assert row["overshoot"]["output_tokens"] == 1055 - 321
+    fitted = preflight_workload(8, 4)
+    assert fitted["dollars"] == pytest.approx(0.483707)
+    assert fitted["fits_kill_guard"] is True
+    assert fitted["dollars"] <= KILL_GUARD_USD <= HARD_CAP_USD
+
+
 def test_stored_saturation_review_rebuilds_the_reason_without_model_saturation():
     """The live model_saturation object is not what a stored report keeps."""
     from automated_grounded_theory.exp_axial_w1 import persist_saturation_review, saturation_record
@@ -1970,6 +2005,69 @@ def test_proposal_and_counterexample_timeouts_finish_on_the_second_resume(tmp_pa
             assert str(row.get("reason") or "") != "review_error"
     timeouts = [item for item in finished["provider_error_history"] if item.get("reason") == "provider_error_timeout"]
     assert {item.get("stage") for item in timeouts} >= {"axial_proposal", "axial_counterexample"}
+
+
+def _ceiling_after_timeout(monkeypatch, tmp_path, *, calls=None, tokens=None):
+    """Time out once, then resume into a real coding ceiling."""
+    import automated_grounded_theory.exp_axial_w1 as exp
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    source, history, frozen = _offline_common(tmp_path)
+    coder = _RejectingCoder(mode="provider_timeout")
+    saver = InMemorySaver()
+    common = dict(
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+        checkpointer=saver,
+        thread_id="ceiling-after-timeout",
+    )
+    stopped = exp.exp_axial_w1(source, coder, **common)
+    assert stopped["status"] == "incomplete"
+    assert stopped["reason"] == "provider_error_timeout"
+    real_procedure = exp.apply_experiment_procedure
+    real_axial = exp.axial_code
+
+    def _tight(procedure, spec):
+        procedure = real_procedure(procedure, spec)
+        if calls is not None:
+            procedure["max_axial_review_calls"] = calls
+        if tokens is not None:
+            procedure["max_axial_review_tokens"] = tokens
+        return procedure
+
+    def _axial(*args, **kwargs):
+        if calls is not None:
+            kwargs["max_axial_review_calls"] = calls
+        if tokens is not None:
+            kwargs["max_axial_review_tokens"] = tokens
+        return real_axial(*args, **kwargs)
+
+    monkeypatch.setattr(exp, "apply_experiment_procedure", _tight)
+    monkeypatch.setattr(exp, "axial_code", _axial)
+    # The ceiling change is the resume under test, so the checkpoint check allows it.
+    return exp.exp_axial_w1(source, coder, resuming=True, allow_changes=True, **common)
+
+
+def test_a_resume_into_token_allowance_keeps_that_stop(monkeypatch, tmp_path):
+    resumed = _ceiling_after_timeout(monkeypatch, tmp_path, tokens=1)
+    meta = resumed["result"].metadata
+    assert meta["axial_stop"] == "token_allowance"
+    assert resumed["stop"] == "token_allowance"
+    assert meta["stop"] == "token_allowance"
+    assert meta["stage_outcomes"]["proposals"]["reason"] == "token_allowance"
+
+
+def test_a_resume_into_call_allowance_keeps_that_stop(monkeypatch, tmp_path):
+    resumed = _ceiling_after_timeout(monkeypatch, tmp_path, calls=1)
+    meta = resumed["result"].metadata
+    assert meta["axial_stop"] == "call_allowance"
+    assert resumed["stop"] == "call_allowance"
+    assert meta["stop"] == "call_allowance"
+    assert meta["stage_outcomes"]["proposals"]["reason"] == "call_allowance"
 
 
 def test_axial_code_records_whether_the_idle_timeout_is_enforced():
