@@ -4795,7 +4795,7 @@ async def _structured_call(
     audits: list[dict[str, Any]] = []
     origin = repairs_kind or (None if kind == "schema_repair" else kind)
     guard_stage = str(origin or kind or stage)
-    from automated_grounded_theory.exp_axial_w1 import _output_allowance, payload_fingerprint, reserve_attempt, settle_attempt
+    from automated_grounded_theory.exp_axial_w1 import payload_fingerprint, reserve_attempt, settle_attempt
 
     guard_estimate = request_input_tokens(messages, schema) if messages else 0
     ledger_stage = "schema_repair" if kind == "schema_repair" else str(spend_stage or guard_stage)
@@ -4836,7 +4836,7 @@ async def _structured_call(
         ledger_stage,
         guard_estimate,
         payload_fingerprint=payload_fingerprint({"stage": ledger_stage, "messages": fingerprint_rows}),
-        output_allowance=_output_allowance(pricing_stage),
+        allowance_stage=pricing_stage,
         evidence_class=evidence_class,
     )
     attempt_id = str(held.get("attempt_id") or "")
@@ -12943,7 +12943,7 @@ class AxialDecisionReviewer:
         if str(metadata.get("axial_stop") or "").startswith("provider_error"):
             audit.update(status="not_sent", reason=str(metadata.get("axial_stop") or ""), needs_review=True, flagged=True)
             return None, audit
-        from automated_grounded_theory.exp_axial_w1 import _output_allowance, payload_fingerprint, reserve_attempt, settle_attempt
+        from automated_grounded_theory.exp_axial_w1 import payload_fingerprint, reserve_attempt, settle_attempt
 
         guard_stage = str(checkpoint or "decision_review")
         held = reserve_attempt(
@@ -12951,7 +12951,6 @@ class AxialDecisionReviewer:
             guard_stage,
             estimate,
             payload_fingerprint=payload_fingerprint(audit["messages"]),
-            output_allowance=_output_allowance(guard_stage),
         )
         attempt_id = str(held.get("attempt_id") or "")
         tracked = str(held.get("status") or "") == "reserved"

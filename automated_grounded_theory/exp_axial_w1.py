@@ -26,6 +26,7 @@ from automated_grounded_theory.axial import (
     axial_code,
 )
 from automated_grounded_theory.backends import (
+    _declared_setting,
     chat_model_settings,
     describe_model,
     experiment_stream_idle_timeout,
@@ -861,6 +862,69 @@ def _stage_max_output() -> dict[str, int]:
 
 
 STAGE_MAX_OUTPUT = _stage_max_output()
+_COMPLETION_CAP_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+
+
+def _positive_token_cap(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = int(value)
+    if number <= 0:
+        return None
+    return number
+
+
+def configured_completion_cap(model: Any) -> int | None:
+    """Largest positive chat completion cap configured on the model.
+
+    The names are ``max_tokens``, ``max_completion_tokens``, and
+    ``max_output_tokens``, on the model or in ``model_kwargs``. None means
+    no cap is configured. A class default of None is not a cap.
+    """
+    if model is None or isinstance(model, str):
+        return None
+    found: list[int] = []
+    for name in _COMPLETION_CAP_FIELDS:
+        number = _positive_token_cap(_declared_setting(model, name))
+        if number is not None:
+            found.append(number)
+    kwargs = _declared_setting(model, "model_kwargs")
+    if isinstance(kwargs, Mapping):
+        for name in _COMPLETION_CAP_FIELDS:
+            number = _positive_token_cap(kwargs.get(name))
+            if number is not None:
+                found.append(number)
+    if not found:
+        return None
+    return max(found)
+
+
+def resolve_relation_review_output_cap(model_cap: int | None) -> int:
+    """Relation-review output reservation.
+
+    321 is the character heuristic. A positive completion cap raises it to
+    that cap. A missing or non-positive cap stays at the heuristic. The
+    heuristic is not a hard bound on the provider.
+    """
+    heuristic = int(STAGE_MAX_OUTPUT["axial_relation_review"])
+    cap = _positive_token_cap(model_cap)
+    if cap is None:
+        return heuristic
+    return max(heuristic, cap)
+
+
+def stage_output_allowance(stage: str, spec: Mapping[str, Any] | None = None) -> int:
+    """Output tokens reserved for one call of ``stage``.
+
+    Only ``axial_relation_review`` reads ``relation_review_output_cap`` from
+    the experiment spec. Every other stage stays on the character heuristic.
+    """
+    base = int(STAGE_MAX_OUTPUT.get(stage) or STAGE_MAX_OUTPUT["axial_proposal"])
+    if stage != "axial_relation_review" or not isinstance(spec, Mapping):
+        return base
+    if "relation_review_output_cap" not in spec:
+        return base
+    return resolve_relation_review_output_cap(spec.get("relation_review_output_cap"))
 
 
 def workload_calls(same: int, lexical: int) -> dict[str, Any]:
@@ -902,6 +966,7 @@ def preflight_workload(
     token_prices: Mapping[str, Any] | None = None,
     per_call_input: int = REQUEST_INPUT_CAP,
     core_candidates: int = 0,
+    relation_review_output_cap: int | None = None,
 ) -> dict[str, Any]:
     """Worst case against the coding ceiling and the frozen dollar cap.
 
@@ -912,6 +977,11 @@ def preflight_workload(
     preflight has no core line.
     """
     del token_prices, core_candidates
+    allowance_spec = (
+        None
+        if relation_review_output_cap is None
+        else {"relation_review_output_cap": relation_review_output_cap}
+    )
     calls = dict(workload_calls(same, lexical))
     repair_calls = max(
         0,
@@ -931,7 +1001,10 @@ def preflight_workload(
     }
     per_call = max(0, int(per_call_input))
     input_tokens = {name: count * per_call for name, count in sent.items()}
-    output_tokens = {name: count * int(STAGE_MAX_OUTPUT[name]) for name, count in sent.items()}
+    stage_max = {
+        name: stage_output_allowance(name, allowance_spec) for name in STAGE_MAX_OUTPUT
+    }
+    output_tokens = {name: count * stage_max[name] for name, count in sent.items()}
     coding_names = ("axial_proposal", "statement_copy_retry", "axial_counterexample", "schema_repair")
     coding_calls = sum(sent[name] for name in coding_names)
     coding_input = sum(input_tokens[name] for name in coding_names)
@@ -969,7 +1042,7 @@ def preflight_workload(
         "coding_input_tokens": coding_input,
         "input_tokens_by_stage": input_tokens,
         "output_tokens_by_stage": output_tokens,
-        "stage_max_output": dict(STAGE_MAX_OUTPUT),
+        "stage_max_output": stage_max,
         "total_calls": sum(sent.values()),
         "total_input_tokens": total_input,
         "total_output_tokens": total_output,
@@ -1006,6 +1079,7 @@ def reduce_scope(
     *,
     per_call_input: int = REQUEST_INPUT_CAP,
     core_candidates: int = 0,
+    relation_review_output_cap: int | None = None,
 ) -> dict[str, Any]:
     """Shrink the 16+8 draw by four pairs until the worst case fits.
 
@@ -1014,7 +1088,12 @@ def reduce_scope(
     """
     same, lexical = DRAW_SAME_RESPONDENT, DRAW_LEXICAL
     original = preflight_workload(
-        same, lexical, token_prices=token_prices, per_call_input=per_call_input, core_candidates=core_candidates,
+        same,
+        lexical,
+        token_prices=token_prices,
+        per_call_input=per_call_input,
+        core_candidates=core_candidates,
+        relation_review_output_cap=relation_review_output_cap,
     )
     steps = [original]
     current = original
@@ -1022,7 +1101,12 @@ def reduce_scope(
         total = same + lexical - REDUCE_STEP
         same, lexical = split_preserving_ratio(total)
         current = preflight_workload(
-            same, lexical, token_prices=token_prices, per_call_input=per_call_input, core_candidates=core_candidates,
+            same,
+            lexical,
+            token_prices=token_prices,
+            per_call_input=per_call_input,
+            core_candidates=core_candidates,
+            relation_review_output_cap=relation_review_output_cap,
         )
         steps.append(current)
         if total == 0:
@@ -1792,14 +1876,10 @@ def _number(value: Any) -> float:
     return float(value)
 
 
-def _worst_case_call_cost(stage: str, input_estimate: int, output_allowance: int | None = None) -> float:
+def _worst_case_call_cost(stage: str, input_estimate: int, output_allowance: int) -> float:
     in_rate, out_rate = _prices()
-    output = int(STAGE_MAX_OUTPUT.get(stage) or STAGE_MAX_OUTPUT["axial_proposal"]) if output_allowance is None else int(output_allowance)
-    return max(0, int(input_estimate)) / 1_000_000 * in_rate + max(0, output) / 1_000_000 * out_rate
-
-
-def _output_allowance(stage: str) -> int:
-    return int(STAGE_MAX_OUTPUT.get(stage) or STAGE_MAX_OUTPUT["axial_proposal"])
+    output = max(0, int(output_allowance))
+    return max(0, int(input_estimate)) / 1_000_000 * in_rate + output / 1_000_000 * out_rate
 
 
 def provider_error_code(exc: BaseException) -> int | None:
@@ -2034,16 +2114,19 @@ def dispatch_spend_gate(
     metadata: Mapping[str, Any],
     stage: str,
     input_estimate: int,
-    output_allowance: int | None = None,
 ) -> str | None:
     """Stop before a call when the kill guard or the hard cap would be crossed.
 
     Exposure is settled usage plus open reservations plus timeout possible
     spend. The next reservation prices input and the stage's max output.
+    Relation review reads the cap persisted on the experiment spec.
     """
-    if _experiment_spec(metadata) is None:
+    spec = _experiment_spec(metadata)
+    if spec is None:
         return None
-    nxt = _worst_case_call_cost(stage, input_estimate, output_allowance)
+    pricing = stage if stage in STAGE_MAX_OUTPUT else "axial_proposal"
+    allowance = stage_output_allowance(pricing, spec)
+    nxt = _worst_case_call_cost(pricing, input_estimate, allowance)
     exposure = _exposure(metadata)
     if exposure + nxt > HARD_CAP_USD:
         return "hard_cap"
@@ -2074,7 +2157,7 @@ def reserve_attempt(
     input_estimate: int,
     *,
     payload_fingerprint: str,
-    output_allowance: int | None = None,
+    allowance_stage: str | None = None,
     attempt_id: str | None = None,
     evidence_class: str | None = None,
 ) -> dict[str, Any]:
@@ -2082,16 +2165,23 @@ def reserve_attempt(
 
     A refused attempt is ``budget_blocked`` and takes no reservation. An open
     reservation is not expenditure. Provider usage stays null until settlement.
+    The output allowance comes from ``stage_output_allowance`` and the
+    experiment spec. ``allowance_stage`` selects which stage the helper
+    prices, which is how a schema repair keeps the repaired stage's output
+    figure while the ledger row stays ``schema_repair``. A caller cannot pass
+    a token count.
     """
-    if _experiment_spec(metadata) is None:
+    spec = _experiment_spec(metadata)
+    if spec is None:
         return {"status": "not_applicable", "attempt_id": "", "stage": stage}
-    pricing = stage if stage in STAGE_MAX_OUTPUT else "axial_proposal"
-    allowance = _output_allowance(pricing) if output_allowance is None else int(output_allowance)
+    recorded = stage if stage in STAGE_MAX_OUTPUT else "axial_proposal"
+    priced = allowance_stage if allowance_stage in STAGE_MAX_OUTPUT else recorded
+    allowance = stage_output_allowance(priced, spec)
     estimate = max(0, int(input_estimate))
     # The reservation is the stage ceiling, not the smaller request estimate.
     # Settled usage above this ceiling is an overshoot and is flagged.
     bound_input = max(estimate, REQUEST_INPUT_CAP)
-    blocked = dispatch_spend_gate(metadata, pricing, bound_input, allowance)
+    blocked = dispatch_spend_gate(metadata, priced, bound_input)
     identifier = attempt_id or _next_attempt_id(metadata)
     if blocked:
         return _append_attempt(metadata, {
@@ -2108,7 +2198,7 @@ def reserve_attempt(
             "overshoot": None,
             "evidence_class": evidence_class or None,
         })
-    dollars = round(_worst_case_call_cost(pricing, bound_input, allowance), 6)
+    dollars = round(_worst_case_call_cost(priced, bound_input, allowance), 6)
     return _append_attempt(metadata, {
         "attempt_id": identifier,
         "stage": stage,
@@ -2983,7 +3073,12 @@ def exp_axial_w1(
     )
     universe_n = len(category_ids)
     draw = select_unexamined_draw(evidence, history["examined_pairs"], seed=int(seed))
-    reduction = reduce_scope(token_prices, core_candidates=universe_n)
+    relation_cap = resolve_relation_review_output_cap(configured_completion_cap(model))
+    reduction = reduce_scope(
+        token_prices,
+        core_candidates=universe_n,
+        relation_review_output_cap=relation_cap,
+    )
     report = {
         "experiment": EXPERIMENT_ID,
         "seed": int(seed),
@@ -3067,6 +3162,7 @@ def exp_axial_w1(
             "Provider retries and the chat model's max_retries are 0. "
             "Quote-copy retries and schema repairs are dispatched through the accounted pool."
         ),
+        "relation_review_output_cap": relation_cap,
     }
     axial_kwargs.pop("provider_max_attempts", None)
     started = time.perf_counter()
