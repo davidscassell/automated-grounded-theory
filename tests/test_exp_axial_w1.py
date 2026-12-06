@@ -251,6 +251,7 @@ class _RejectingCoder(FakeAxialCoder):
             "provider_500", "provider_429", "provider_502", "provider_503", "provider_400",
             "provider_timeout", "provider_connection", "provider_at_5", "provider_proposal_11", "relation_error",
             "counter_500", "counter_503", "counter_connection", "timeout_then_counter",
+            "relation_timeout",
         }:
             from langchain_core.runnables import RunnableLambda
 
@@ -284,6 +285,9 @@ class _RejectingCoder(FakeAxialCoder):
                     error = TimeoutError("timed out")
                 elif parent.mode == "timeout_then_counter" and name == "AxialCounterexampleBatch" and parent.counter_errors == 0:
                     parent.counter_errors += 1
+                    error = TimeoutError("timed out")
+                elif parent.mode == "relation_timeout" and name == "AxialRelationDecisions" and parent.relation_errors == 0:
+                    parent.relation_errors += 1
                     error = TimeoutError("timed out")
                 elif parent.mode == "relation_error" and name == "AxialRelationDecisions" and parent.relation_errors == 0:
                     parent.relation_errors += 1
@@ -1166,6 +1170,179 @@ def test_a_reservation_is_not_expenditure_and_a_timeout_is_possible_spend():
     assert metadata["exp_spend_unknown"] is True
     assert metadata["exp_dollars_spent"] == settled["settlement"]["dollars"]
     assert metadata["exp_possible_dollars"] > metadata["exp_dollars_spent"]
+
+
+def test_relation_review_output_cap_sizes_the_reservation_and_the_preflight():
+    """No cap stays at 321. A positive completion cap raises only relation review."""
+    from automated_grounded_theory.exp_axial_w1 import (
+        STAGE_MAX_OUTPUT,
+        configured_completion_cap,
+        preflight_workload,
+        reserve_attempt,
+        resolve_relation_review_output_cap,
+        settle_attempt,
+    )
+
+    assert resolve_relation_review_output_cap(None) == 321
+    assert resolve_relation_review_output_cap(0) == 321
+    assert resolve_relation_review_output_cap(100) == 321
+    assert resolve_relation_review_output_cap(2048) == 2048
+    plain = preflight_workload(8, 4)
+    assert plain["stage_max_output"] == STAGE_MAX_OUTPUT
+    assert plain["stage_max_output"]["axial_relation_review"] == 321
+    assert plain["dollars"] == pytest.approx(0.483707)
+    assert plain["total_output_tokens"] == 46_483
+    capped = preflight_workload(8, 4, relation_review_output_cap=2048)
+    assert capped["stage_max_output"]["axial_relation_review"] == 2048
+    assert capped["stage_max_output"]["axial_proposal"] == STAGE_MAX_OUTPUT["axial_proposal"]
+    assert capped["stage_max_output"]["axial_saturation_review"] == STAGE_MAX_OUTPUT["axial_saturation_review"]
+    assert capped["dollars"] == pytest.approx(0.535518)
+    assert capped["fits_kill_guard"] is True
+    low = preflight_workload(8, 4, relation_review_output_cap=100)
+    assert low["dollars"] == pytest.approx(0.483707)
+    assert low["stage_max_output"]["axial_relation_review"] == 321
+
+    class _Capped:
+        def __init__(self, **values):
+            self.__dict__.update(values)
+
+    assert configured_completion_cap(_Capped()) is None
+    assert configured_completion_cap(_Capped(max_tokens=2048)) == 2048
+    assert configured_completion_cap(_Capped(max_completion_tokens=1024)) == 1024
+    assert configured_completion_cap(_Capped(max_output_tokens=4096)) == 4096
+    assert configured_completion_cap(_Capped(max_tokens=100, max_completion_tokens=2048)) == 2048
+    assert configured_completion_cap(_Capped(max_tokens=0, model_kwargs={"max_tokens": -1})) is None
+
+    bare = {"procedure": {"exp_axial_w1": {"enabled": True}}}
+    held = reserve_attempt(bare, "axial_relation_review", 100, payload_fingerprint="rel")
+    assert held["output_allowance"] == 321
+    settle_attempt(bare, held["attempt_id"], usage={"input_tokens": 100, "output_tokens": 1055}, known=True)
+    settled = bare["exp_attempt_ledger"][0]
+    assert settled["provider_usage"]["output_tokens"] == 1055
+    assert settled["overshoot"]["output_tokens"] == 1055 - 321
+
+    spec = {"procedure": {"exp_axial_w1": {"enabled": True, "relation_review_output_cap": 2048}}}
+    wide = reserve_attempt(spec, "axial_relation_review", 100, payload_fingerprint="wide")
+    assert wide["reservation"]["output_tokens"] == 2048
+    settle_attempt(spec, wide["attempt_id"], usage={"input_tokens": 100, "output_tokens": 1055}, known=True)
+    exact = spec["exp_attempt_ledger"][0]
+    assert exact["provider_usage"]["output_tokens"] == 1055
+    assert exact.get("overshoot") in (None, {})
+    other = reserve_attempt(spec, "axial_proposal", 100, payload_fingerprint="proposal")
+    assert other["output_allowance"] == STAGE_MAX_OUTPUT["axial_proposal"]
+
+
+def test_a_relation_timeout_reserves_the_completion_cap_and_resume_keeps_it(tmp_path, monkeypatch):
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    import automated_grounded_theory.exp_axial_w1 as exp
+
+    monkeypatch.setattr(exp, "fingerprint_differences", lambda frozen, current: [])
+    source, history, frozen = _offline_common(tmp_path)
+    coder = _RejectingCoder(mode="relation_timeout")
+    object.__setattr__(coder, "max_tokens", 2048)
+    saver = InMemorySaver()
+    common = dict(
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+        checkpointer=saver,
+        thread_id="relation-cap-timeout",
+    )
+    stopped = exp.exp_axial_w1(source, coder, **common)
+    assert stopped["status"] == "incomplete"
+    assert stopped["preflight"]["reduced"]["dollars"] == pytest.approx(0.535518)
+    assert stopped["preflight"]["reduced"]["stage_max_output"]["axial_relation_review"] == 2048
+    assert stopped["result"].metadata["procedure"]["exp_axial_w1"]["relation_review_output_cap"] == 2048
+    failed = [row for row in stopped["attempt_ledger"] if row.get("stage") == "axial_relation_review" and row.get("status") == "failed"]
+    assert len(failed) == 1
+    assert failed[0]["reservation"]["output_tokens"] == 2048
+    assert failed[0]["settlement"]["possible_dollars"] == failed[0]["reservation"]["dollars"]
+    assert failed[0]["provider_usage"] is None
+    resumed = exp.exp_axial_w1(source, coder, resuming=True, **common)
+    assert resumed["status"] == "completed"
+    restored = [row for row in resumed["attempt_ledger"] if row.get("attempt_id") == failed[0]["attempt_id"]]
+    assert len(restored) == 1
+    assert restored[0]["status"] == "failed"
+    assert restored[0]["reservation"]["output_tokens"] == 2048
+    assert restored[0]["settlement"]["possible_dollars"] == failed[0]["settlement"]["possible_dollars"]
+
+
+def test_saturation_is_the_call_that_meets_the_kill_guard_after_capped_relation_reviews():
+    from automated_grounded_theory.exp_axial_w1 import reserve_attempt, settle_attempt
+
+    metadata = {"procedure": {"exp_axial_w1": {"enabled": True, "relation_review_output_cap": 2048}}}
+    reserved = []
+    for index in range(43):
+        row = reserve_attempt(metadata, "axial_relation_review", 6000, payload_fingerprint=f"rel-{index}")
+        assert row["status"] == "reserved"
+        assert row["output_allowance"] == 2048
+        settle_attempt(
+            metadata,
+            row["attempt_id"],
+            usage={"input_tokens": 6000, "output_tokens": 2048},
+            known=True,
+        )
+        reserved.append(row)
+    blocked = reserve_attempt(metadata, "axial_saturation_review", 6000, payload_fingerprint="saturation")
+    assert blocked["status"] == "budget_blocked"
+    assert blocked["reason"] == "kill_guard"
+    assert blocked["output_allowance"] != 2048
+    assert metadata["exp_attempt_ledger"][-2]["stage"] == "axial_relation_review"
+    assert metadata["exp_attempt_ledger"][-1]["stage"] == "axial_saturation_review"
+
+
+def test_relation_review_packing_ignores_the_completion_cap():
+    from automated_grounded_theory.decision_review import build_decision_plan
+
+    ids = [f"rel-{index}" for index in range(6)]
+
+    def estimate(chunk):
+        return 400 * len(list(chunk))
+
+    first = build_decision_plan(
+        ids, estimate, kind="axial_relation_review", per_request=6000, max_tokens=24000, max_calls=8, omit_reason="single_relationship_exceeds_request_budget",
+    )
+    second = build_decision_plan(
+        ids, estimate, kind="axial_relation_review", per_request=6000, max_tokens=24000, max_calls=8, omit_reason="single_relationship_exceeds_request_budget",
+    )
+    assert first == second
+    assert first["per_request_budget"] == 6000
+    assert first["max_tokens"] == 24000
+    assert "relation_review_output_cap" not in first
+    assert all(len(chunk) == 6 or sum(len(chunk) for chunk in first["chunks"]) == 6 for chunk in first["chunks"])
+
+
+def test_schema_repair_keeps_the_repaired_stage_output_allowance():
+    """A schema repair is ledgered as schema_repair and priced as the stage it repairs."""
+    import inspect
+
+    from automated_grounded_theory.exp_axial_w1 import STAGE_MAX_OUTPUT, reserve_attempt
+
+    assert "output_allowance" not in inspect.signature(reserve_attempt).parameters
+    metadata = {"procedure": {"exp_axial_w1": {"enabled": True, "relation_review_output_cap": 2048}}}
+    counter = reserve_attempt(
+        metadata,
+        "schema_repair",
+        100,
+        payload_fingerprint="counter-repair",
+        allowance_stage="axial_counterexample",
+    )
+    relation = reserve_attempt(
+        metadata,
+        "schema_repair",
+        100,
+        payload_fingerprint="relation-repair",
+        allowance_stage="axial_relation_review",
+    )
+    assert counter["stage"] == "schema_repair"
+    assert counter["output_allowance"] == STAGE_MAX_OUTPUT["axial_counterexample"]
+    assert counter["output_allowance"] != STAGE_MAX_OUTPUT["schema_repair"]
+    assert relation["stage"] == "schema_repair"
+    assert relation["output_allowance"] == 2048
 
 
 def test_relation_review_output_above_the_heuristic_is_an_overshoot():
