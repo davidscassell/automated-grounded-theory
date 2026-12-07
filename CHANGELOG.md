@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.46
+
+- The exp-axial-w1 headline `counterexample_relevance` requires `valid_test`, the same predicate as the axial summary. `relevant_unfiltered` keeps supports, contradicts, and qualifies without that check. `valid_test_false` counts judgments whose test is false. The returned-assessment denominator is unchanged. A rate is null only when no assessment was returned. `compare_runs` prints counts, denominators, Jaccard overlap, tier agreement, decision agreement, and both relevance figures for two or more saved runs. It does not print ids, hashes, statement text, excerpts, or paths. `pattern_min_cases` stays 2. No LLM judge is added. Prompts and the model-config fingerprint are unchanged. The eligibility-rules hash moves because it includes `policy_version`. The eligibility rules do not.
+- `policy_version` is `0.9.46`.
+
 ## 0.9.45
 
 - The experiment report and the graph checkpoint share one status. `completed` means the round finished. `complete` is true only then. Unsearched counterexample candidates do not make that status `budget_limited`. Their stop is `counterexample_budget`, which is not a dollar or call stop. The stage stays `budget_limited` with that reason. Older checkpoints used `budget` for the same fact, and a re-report rewrites it. A finish after a cleared provider error still leaves the run stop empty. `budget_limited` means a live coding ceiling: `token_allowance`, `call_allowance`, or `request_budget`. `incomplete` means a provider error, unreviewed relations, `kill_guard`, or `hard_cap`. A later human saturation decision still closes a round that recorded a dollar-guard block.

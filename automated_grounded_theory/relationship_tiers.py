@@ -58,6 +58,42 @@ _ATTRIBUTION = (
 )
 _GROUNDED_STEMS = 2
 _RELEVANT = frozenset({"supports", "contradicts", "qualifies"})
+
+
+def counterexample_judgment_is_relevant(row: Mapping[str, Any], *, require_valid_test: bool = True) -> bool:
+    """A supports, contradicts, or qualifies judgment.
+
+    The headline count requires ``valid_test``. The same predicate is the
+    axial summary and the experiment relevance figure. A missing or false
+    ``valid_test`` is not relevant when that check is on. Synthetic rows are
+    not judgments.
+    """
+    if not isinstance(row, Mapping) or row.get("synthetic"):
+        return False
+    if row.get("judgment") not in _RELEVANT:
+        return False
+    if require_valid_test and not row.get("valid_test"):
+        return False
+    return True
+
+
+def summarize_counterexample_judgments(judgments: Sequence[Any]) -> dict[str, int]:
+    """Counts shared by the axial summary and the experiment headline.
+
+    ``relevant_judgments`` requires ``valid_test``. ``relevant_unfiltered``
+    does not. ``valid_test_false`` counts those judgments separately, including
+    a relevant label whose test did not validate. Nothing in that split is
+    dropped.
+    """
+    rows = [row for row in judgments or [] if isinstance(row, Mapping) and not row.get("synthetic")]
+    return {
+        "judgments": len(rows),
+        "relevant_judgments": sum(1 for row in rows if counterexample_judgment_is_relevant(row)),
+        "relevant_unfiltered": sum(
+            1 for row in rows if counterexample_judgment_is_relevant(row, require_valid_test=False)
+        ),
+        "valid_test_false": sum(1 for row in rows if row.get("valid_test") is False),
+    }
 _ANALYST_LABELS = (
     "analyst interprets",
     "analyst interpretation",
@@ -678,9 +714,7 @@ def _search_report(relationship: Mapping[str, Any], *, kind: str) -> str:
         if str(case.get("passage_id") or "") == "synthetic-counterexample":
             continue
         judgments.append(case)
-    relevant = any(
-        case.get("valid_test") and str(case.get("judgment") or "") in _RELEVANT for case in judgments
-    )
+    relevant = any(counterexample_judgment_is_relevant(case) for case in judgments)
     if relevant:
         return "reported"
     return "undefined"

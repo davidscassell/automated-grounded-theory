@@ -1,6 +1,6 @@
 {
   "commit": "offline-fixture",
-  "eligibility_rules": "e42584dfafe5d029d4a772162a4f739b63105a9a2221c457994811c9fd47364f",
+  "eligibility_rules": "738c48314fe101454685e69746b95d49efcf15ad3818bf374aba97714eedcaec",
   "export_manifest": "2a8abd7c2c12a92944a040f0c622b8cdca7c78c2b9e8b7f1af8446f9b8b76f9e",
   "model_config": "f45e62ee4d34d7e28bee5d24c028434980799b5139402c71af779b0b82a43f95",
   "prompts": "ac9887392bccb872bbf0847539295c6b5660b6e48ce4f8755a0d4155caf153ed"

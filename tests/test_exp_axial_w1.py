@@ -708,12 +708,18 @@ def test_exp_axial_w1_unexamined_single_document_round(tmp_path):
     assert "tier_below_min_cases" in failures
     assert "not_accepted" in failures
     assert metrics["overall"]["counterexample_calls"] == 12
-    assert metrics["overall"]["counterexample_relevance"] == 1.0
+    assert metrics["overall"]["counterexample_returned"] == 12
+    assert metrics["overall"]["counterexample_relevant"] == 8
+    assert metrics["overall"]["counterexample_relevant_unfiltered"] == 12
+    assert metrics["overall"]["counterexample_valid_test_false"] == 4
+    assert metrics["overall"]["counterexample_relevance"] == 0.6667
+    assert metrics["overall"]["counterexample_relevance_unfiltered"] == 1.0
     assert metrics["overall"]["elapsed_seconds"] is not None
     assert metrics["by_class"][CLASS_SAME]["supporting_cases"] is not None
     assert metrics["by_class"][CLASS_LEXICAL]["additional_supporting_cases"] is not None
     relevance = counterexample_relevance_by_class([], chosen)
     assert relevance["overall"]["counterexample_relevance"] is None
+    assert relevance["overall"]["counterexample_relevance_unfiltered"] is None
     assert relevance["overall"]["returned_assessments"] == 0
     assert relevance["overall"]["calls"] == 0
     procedure = report["result"].metadata["procedure"]
@@ -723,6 +729,40 @@ def test_exp_axial_w1_unexamined_single_document_round(tmp_path):
     assert procedure["one_document_one_respondent"] is False
     assert procedure["allowance_transfers"] == []
     assert report["result"].metadata["retry_policy"]["provider_max_attempts"] == 1
+
+
+def test_headline_relevance_requires_valid_test_and_matches_the_axial_summary():
+    """valid_test false stays in the diagnostic and out of the headline."""
+    from automated_grounded_theory.relationship_tiers import summarize_counterexample_judgments
+
+    judgments = [
+        {"from_id": "a", "to_id": "b", "judgment": "supports", "valid_test": True},
+        {"from_id": "a", "to_id": "b", "judgment": "contradicts", "valid_test": False},
+        {"from_id": "a", "to_id": "b", "judgment": "qualifies", "valid_test": False},
+        {"from_id": "c", "to_id": "d", "judgment": "irrelevant", "valid_test": False},
+        {"from_id": "c", "to_id": "d", "judgment": "supports", "valid_test": True},
+    ]
+    rounds = [
+        {"from_id": "a", "to_id": "b", "evidence_class": CLASS_SAME},
+        {"from_id": "c", "to_id": "d", "evidence_class": CLASS_LEXICAL},
+    ]
+    summary = summarize_counterexample_judgments(judgments)
+    report = counterexample_relevance_by_class(judgments, rounds)
+    overall = report["overall"]
+    assert summary["relevant_judgments"] == 2
+    assert summary["relevant_unfiltered"] == 4
+    assert summary["valid_test_false"] == 3
+    assert overall["relevant_assessments"] == summary["relevant_judgments"]
+    assert overall["relevant_unfiltered"] == summary["relevant_unfiltered"]
+    assert overall["valid_test_false"] == summary["valid_test_false"]
+    assert overall["returned_assessments"] == 5
+    assert overall["counterexample_relevance"] == pytest.approx(2 / 5)
+    assert overall["counterexample_relevance_unfiltered"] == pytest.approx(4 / 5)
+    assert report[CLASS_SAME]["relevant_assessments"] == 1
+    assert report[CLASS_SAME]["relevant_unfiltered"] == 3
+    assert report[CLASS_SAME]["valid_test_false"] == 2
+    assert report[CLASS_LEXICAL]["relevant_assessments"] == 1
+    assert report[CLASS_LEXICAL]["returned_assessments"] == 2
 
 
 def test_the_package_does_not_shadow_the_experiment_module():
@@ -1749,8 +1789,10 @@ def test_exp_axial_w1_integration_gate(tmp_path):
     counter = finished["counterexamples"]
     assert counter["calls"] >= 1
     assert counter["returned_assessments"] >= 1
-    assert counter["relevant_assessments"] >= 1
+    assert counter["relevant_unfiltered"] >= 1
+    assert counter["relevant_assessments"] <= counter["relevant_unfiltered"]
     assert counter["counterexample_relevance"] is not None
+    assert counter["counterexample_relevance_unfiltered"] is not None
     kept = [row for row in finished["result"].relationships if not row.get("synthetic")]
     dispositions = {str(row.get("human_disposition") or row.get("disposition") or "") for row in kept}
     requested = {str(row.get("acceptance_requested") or "") for row in kept}
