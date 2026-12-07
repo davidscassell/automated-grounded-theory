@@ -1,6 +1,6 @@
 [project]
 name = "automated_grounded_theory"
-version = "0.9.45"
+version = "0.9.46"
 description = "Automated initial open coding, a theme report, and optional focused, axial, selective, and within-corpus sampling stages, with any LangChain chat model."
 readme = "README.md"
 license = "MIT"
@@ -10,6 +10,7 @@ dependencies = [
     "langchain-core>=0.3",
     "langgraph>=1.2,<2",
     "pydantic>=2",
+    "httpx>=0.28,<0.29",
 ]
 
 [project.optional-dependencies]
@@ -40,6 +41,7 @@ dev = [
 [project.scripts]
 agt-evaluate = "automated_grounded_theory.evaluate:main"
 agt-focused = "automated_grounded_theory.focused:main"
+compare_runs = "automated_grounded_theory.compare_runs:main"
 
 [project.urls]
 Homepage = "https://github.com/davidscassell/automated-grounded-theory"

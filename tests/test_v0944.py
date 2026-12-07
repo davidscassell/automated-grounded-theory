@@ -22,8 +22,8 @@ from automated_grounded_theory.version import __version__
 
 
 def test_version_is_0944():
-    assert __version__ == "0.9.45"
-    assert POLICY_VERSION == "0.9.45"
+    assert __version__ == "0.9.46"
+    assert POLICY_VERSION == "0.9.46"
 
 
 def test_a_core_on_one_eligible_relationship_is_provisional():

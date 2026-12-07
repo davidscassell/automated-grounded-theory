@@ -141,6 +141,8 @@ from automated_grounded_theory.relationship_tiers import (
     case_id_of,
     citation_qualifies,
     classify_pair_evidence,
+    counterexample_judgment_is_relevant,
+    summarize_counterexample_judgments,
     denies_causal_language,
     effective_paradigm_role,
     effective_statement,
@@ -1975,10 +1977,7 @@ def _coverage(state: Mapping[str, Any]) -> dict[str, Any]:
         if not cases:
             continue
         judged_search += 1
-        if any(
-            case.get("valid_test") and str(case.get("judgment") or "") in {"supports", "contradicts", "qualifies"}
-            for case in cases
-        ):
+        if any(counterexample_judgment_is_relevant(case) for case in cases):
             relevant_search += 1
     disputed = sum(1 for row in relationships if str(row.get("evidence_condition") or "") == "disputed")
     cross_rows = [
@@ -7955,23 +7954,20 @@ def _counterexample_node(runtime: AxialRuntime):
                 and not case.get("synthetic")
                 and str(case.get("passage_id") or "") != SYNTHETIC_PASSAGE_ID
             ]
-            relevant_case = any(
-                case.get("valid_test") and str(case.get("judgment") or "") in {"supports", "contradicts", "qualifies"}
-                for case in cases
-            )
+            relevant_case = any(counterexample_judgment_is_relevant(case) for case in cases)
             row["negative_case_search"] = bool(relevant_case)
         metadata["axial_tokens_estimated"] = estimated
         judgments = []
         for row in relationships:
             judgments.extend(row.get("counterexamples") or [])
-        relevant = sum(
-            1
-            for row in judgments
-            if row.get("valid_test") and row.get("judgment") in {"supports", "contradicts", "qualifies"} and not row.get("synthetic")
-        )
-        judged = [row for row in judgments if not row.get("synthetic")]
-        metadata["axial_counterexample_relevance"]["judgments"] = len(judged)
+        summary = summarize_counterexample_judgments(judgments)
+        relevant = summary["relevant_judgments"]
+        judged = [row for row in judgments if isinstance(row, Mapping) and not row.get("synthetic")]
+        metadata["axial_counterexample_relevance"]["judgments"] = summary["judgments"]
         metadata["axial_counterexample_relevance"]["relevant_judgments"] = relevant
+        metadata["axial_counterexample_relevance"]["relevant_unfiltered"] = summary["relevant_unfiltered"]
+        metadata["axial_counterexample_relevance"]["valid_test_false"] = summary["valid_test_false"]
+        metadata["axial_counterexample_relevance"]["valid_test_missing"] = summary["valid_test_missing"]
         if not judged:
             relevance_rate = None
             relevance_label = "undefined_no_judgment"

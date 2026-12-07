@@ -58,6 +58,64 @@ _ATTRIBUTION = (
 )
 _GROUNDED_STEMS = 2
 _RELEVANT = frozenset({"supports", "contradicts", "qualifies"})
+
+
+def counterexample_judgment_is_relevant(row: Mapping[str, Any], *, require_valid_test: bool = True) -> bool:
+    """A supports, contradicts, or qualifies judgment.
+
+    The headline count requires ``valid_test``. The same predicate is the
+    axial summary and the experiment relevance figure. A missing or false
+    ``valid_test`` is not relevant when that check is on. Synthetic rows are
+    not judgments.
+    """
+    if not isinstance(row, Mapping) or row.get("synthetic"):
+        return False
+    if row.get("judgment") not in _RELEVANT:
+        return False
+    if require_valid_test and not row.get("valid_test"):
+        return False
+    return True
+
+
+def _relevant_label_valid_test_bucket(row: Mapping[str, Any]) -> str | None:
+    """How a relevant label sits relative to the headline.
+
+    ``headline`` is a truthy ``valid_test``, the axial summary's test.
+    ``false`` is the boolean false. ``missing`` is absent or any other
+    non-true value. An irrelevant judgment is not in this split.
+    """
+    if not counterexample_judgment_is_relevant(row, require_valid_test=False):
+        return None
+    if counterexample_judgment_is_relevant(row):
+        return "headline"
+    if row.get("valid_test") is False:
+        return "false"
+    return "missing"
+
+
+def summarize_counterexample_judgments(judgments: Sequence[Any]) -> dict[str, int]:
+    """Counts shared by the axial summary and the experiment headline.
+
+    ``relevant_judgments`` requires a truthy ``valid_test``.
+    ``relevant_unfiltered`` does not. For relevant labels,
+    ``relevant_unfiltered - relevant_judgments`` equals
+    ``valid_test_false + valid_test_missing``. ``valid_test_false`` is the
+    boolean false. ``valid_test_missing`` is absent or any other non-true
+    value. Irrelevant judgments stay in ``judgments`` and are not part of
+    that split.
+    """
+    rows = [row for row in judgments or [] if isinstance(row, Mapping) and not row.get("synthetic")]
+    buckets = [
+        _relevant_label_valid_test_bucket(row)
+        for row in rows
+    ]
+    return {
+        "judgments": len(rows),
+        "relevant_judgments": sum(1 for item in buckets if item == "headline"),
+        "relevant_unfiltered": sum(1 for item in buckets if item is not None),
+        "valid_test_false": sum(1 for item in buckets if item == "false"),
+        "valid_test_missing": sum(1 for item in buckets if item == "missing"),
+    }
 _ANALYST_LABELS = (
     "analyst interprets",
     "analyst interpretation",
@@ -678,9 +736,7 @@ def _search_report(relationship: Mapping[str, Any], *, kind: str) -> str:
         if str(case.get("passage_id") or "") == "synthetic-counterexample":
             continue
         judgments.append(case)
-    relevant = any(
-        case.get("valid_test") and str(case.get("judgment") or "") in _RELEVANT for case in judgments
-    )
+    relevant = any(counterexample_judgment_is_relevant(case) for case in judgments)
     if relevant:
         return "reported"
     return "undefined"

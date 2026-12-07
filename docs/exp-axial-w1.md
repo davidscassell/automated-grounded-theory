@@ -1,6 +1,6 @@
 # Experiment exp-axial-w1
 
-Status: opt-in. Package `policy_version` is `0.9.45`. The default axial planner, the default call ceilings (8 calls and 24,000 tokens), focused rereading, `pattern_min_cases` (2), and `one_document_one_respondent` (off) are unchanged. No LLM judge is added. This experiment does not call a model by itself. The caller passes the model. A test uses a fake.
+Status: opt-in. Package `policy_version` is `0.9.46`. The default axial planner, the default call ceilings (8 calls and 24,000 tokens), focused rereading, `pattern_min_cases` (2), and `one_document_one_respondent` (off) are unchanged. No LLM judge is added. This experiment does not call a model by itself. The caller passes the model. A test uses a fake.
 
 `exp_axial_w1` is the entry point. `axial_code` does not select this draw unless that entry point passes `experiment`.
 
@@ -61,8 +61,12 @@ Each figure is null when it was not computed. The report breaks these out for sa
 - reviewer accepted, reviewer rejected, and `downstream_eligible` counts, kept apart. `relation_review.left_proposed` counts rows the reviewer left `proposed`, overall and per class. That count is not part of accepted or rejected. The dry-run stub leaves tier 1 proposed, accepts tier 2 only when both endpoints are anchored, and rejects any other tier 2 row. Tier 0 is rejected. Tier 3 and above stay proposed, and the stub never sets verified. A boolean, a missing tier, or a value `int()` cannot parse stays proposed. A numeric string or a float is converted with `int()`, so `"2"` and `2.7` are tier 2. The choice does not depend on a seed. `proposed` is not rewritten.
 - supporting cases, and additional supporting cases that quote both endpoints and are not the cited case. Identity is the respondent, otherwise the document, taken from the cited passage itself. A case that shares that identity is excluded even when none of its passages is the cited one
 - eligibility failures by specific reason (`tier_below_min_cases`, `disputed`, `not_accepted`, `no_anchored_quote`, and other named blocks). `accepted` and `ineligible` are not failure reasons
-- counterexample calls, returned assessments, and relevant assessments; relevance is null only when no assessment was returned
+- counterexample calls, returned assessments, and relevant assessments. The headline `counterexample_relevance` counts supports, contradicts, or qualifies only when `valid_test` is truthy, the same rule as the axial summary. `relevant_unfiltered` keeps that count without the check. For those labels, `relevant_unfiltered` minus the headline equals `valid_test_false` plus `valid_test_missing`. False is the boolean false. Missing is absent or any other non-true value. Irrelevant judgments stay in the returned denominator and are not part of that split. The denominator does not change. A rate is null only when no assessment was returned
 - input tokens, output tokens, and dollars from the attempt ledger, by class, with calls that have no single class in `unattributed`. Per-class figures plus unattributed equal the overall ledger totals. Elapsed seconds stay on the overall row.
+
+## Comparing runs
+
+`compare_runs REPORT RELS [REPORT RELS ...]` reads two or more runs. Each run is the experiment report JSON followed by the relationships JSON. The first run is `run1`, the next is `run2`, and so on. The output is counts, denominators, Jaccard overlap of retained relations, of relations whose reviewer disposition is still `proposed`, and of grounded relations, plus tier agreement, decision-field agreement, and both relevance figures. `retained` is every non-synthetic relation. `still_proposed` is only a disposition that is still `proposed`. The relation key is the sorted endpoint pair plus the statement hash. The command does not print that key, and it does not print ids, hashes, statement text, excerpts, or paths. A failure writes one fixed word on stderr and does not repeat the input. An empty overlap or an agreement with nothing to compare is null.
 
 ## Candidate manifest
 

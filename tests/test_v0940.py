@@ -26,8 +26,8 @@ from tests.test_v080 import FakeAxialCoder
 
 
 def test_version_is_0940_and_pattern_minimum_stays_two():
-    assert __version__ == "0.9.45"
-    assert POLICY_VERSION == "0.9.45"
+    assert __version__ == "0.9.46"
+    assert POLICY_VERSION == "0.9.46"
     assert PATTERN_MIN_CASES == 2
 
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.46
+
+- The exp-axial-w1 headline `counterexample_relevance` requires a truthy `valid_test`, the same predicate as the axial summary. `relevant_unfiltered` keeps supports, contradicts, and qualifies without that check. For those labels, `relevant_unfiltered` minus the headline equals `valid_test_false` plus `valid_test_missing`. False is the boolean false. Missing is absent or any other non-true value. Irrelevant judgments stay in the returned denominator. The denominator is unchanged. A rate is null only when no assessment was returned. `compare_runs` prints counts, denominators, Jaccard overlap of retained relations and of relations still `proposed`, tier agreement, decision agreement, and both relevance figures for two or more saved runs. `still_proposed` is not every retained relation. It does not print ids, hashes, statement text, excerpts, or paths. A malformed input writes `error` and exits non-zero. `pattern_min_cases` stays 2. No LLM judge is added. Prompts are unchanged. The offline fixture model config (`_RejectingCoder`, timeout 300) stays `f45e62ee4d34d7e28bee5d24c028434980799b5139402c71af779b0b82a43f95`. The streamed Colab freeze model config stays `69b04f9c07ad9a6518b84631e49da92bf7918df907e99e86f6896abacf01fb5f`. The export manifest is unchanged. The eligibility-rules hash moves because it includes `policy_version`. The eligibility rules do not.
+- `httpx` is pinned to `>=0.28,<0.29`, the range `test_httpx_client_used_on_one_loop_works_on_the_model_loop` already requires.
+- `policy_version` is `0.9.46`.
+
 ## 0.9.45
 
 - The experiment report and the graph checkpoint share one status. `completed` means the round finished. `complete` is true only then. Unsearched counterexample candidates do not make that status `budget_limited`. Their stop is `counterexample_budget`, which is not a dollar or call stop. The stage stays `budget_limited` with that reason. Older checkpoints used `budget` for the same fact, and a re-report rewrites it. A finish after a cleared provider error still leaves the run stop empty. `budget_limited` means a live coding ceiling: `token_allowance`, `call_allowance`, or `request_budget`. `incomplete` means a provider error, unreviewed relations, `kill_guard`, or `hard_cap`. A later human saturation decision still closes a round that recorded a dollar-guard block.
