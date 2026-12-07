@@ -7967,6 +7967,7 @@ def _counterexample_node(runtime: AxialRuntime):
         metadata["axial_counterexample_relevance"]["relevant_judgments"] = relevant
         metadata["axial_counterexample_relevance"]["relevant_unfiltered"] = summary["relevant_unfiltered"]
         metadata["axial_counterexample_relevance"]["valid_test_false"] = summary["valid_test_false"]
+        metadata["axial_counterexample_relevance"]["valid_test_missing"] = summary["valid_test_missing"]
         if not judged:
             relevance_rate = None
             relevance_label = "undefined_no_judgment"

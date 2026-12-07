@@ -712,6 +712,10 @@ def test_exp_axial_w1_unexamined_single_document_round(tmp_path):
     assert metrics["overall"]["counterexample_relevant"] == 8
     assert metrics["overall"]["counterexample_relevant_unfiltered"] == 12
     assert metrics["overall"]["counterexample_valid_test_false"] == 4
+    assert metrics["overall"]["counterexample_valid_test_missing"] == 0
+    assert metrics["overall"]["counterexample_relevant_unfiltered"] - metrics["overall"]["counterexample_relevant"] == (
+        metrics["overall"]["counterexample_valid_test_false"] + metrics["overall"]["counterexample_valid_test_missing"]
+    )
     assert metrics["overall"]["counterexample_relevance"] == 0.6667
     assert metrics["overall"]["counterexample_relevance_unfiltered"] == 1.0
     assert metrics["overall"]["elapsed_seconds"] is not None
@@ -751,16 +755,37 @@ def test_headline_relevance_requires_valid_test_and_matches_the_axial_summary():
     overall = report["overall"]
     assert summary["relevant_judgments"] == 2
     assert summary["relevant_unfiltered"] == 4
-    assert summary["valid_test_false"] == 3
+    assert summary["valid_test_false"] == 2
+    assert summary["valid_test_missing"] == 0
+    assert summary["relevant_unfiltered"] - summary["relevant_judgments"] == (
+        summary["valid_test_false"] + summary["valid_test_missing"]
+    )
     assert overall["relevant_assessments"] == summary["relevant_judgments"]
     assert overall["relevant_unfiltered"] == summary["relevant_unfiltered"]
     assert overall["valid_test_false"] == summary["valid_test_false"]
+    assert overall["valid_test_missing"] == summary["valid_test_missing"]
+    assert overall["relevant_unfiltered"] - overall["relevant_assessments"] == (
+        overall["valid_test_false"] + overall["valid_test_missing"]
+    )
     assert overall["returned_assessments"] == 5
     assert overall["counterexample_relevance"] == pytest.approx(2 / 5)
     assert overall["counterexample_relevance_unfiltered"] == pytest.approx(4 / 5)
     assert report[CLASS_SAME]["relevant_assessments"] == 1
     assert report[CLASS_SAME]["relevant_unfiltered"] == 3
     assert report[CLASS_SAME]["valid_test_false"] == 2
+    assert report[CLASS_SAME]["valid_test_missing"] == 0
+    missing = [
+        {"from_id": "a", "to_id": "b", "judgment": "supports"},
+        {"from_id": "a", "to_id": "b", "judgment": "qualifies", "valid_test": "yes"},
+    ]
+    missing_summary = summarize_counterexample_judgments(missing)
+    assert missing_summary["relevant_judgments"] == 1
+    assert missing_summary["relevant_unfiltered"] == 2
+    assert missing_summary["valid_test_false"] == 0
+    assert missing_summary["valid_test_missing"] == 1
+    assert missing_summary["relevant_unfiltered"] - missing_summary["relevant_judgments"] == (
+        missing_summary["valid_test_false"] + missing_summary["valid_test_missing"]
+    )
     assert report[CLASS_LEXICAL]["relevant_assessments"] == 1
     assert report[CLASS_LEXICAL]["returned_assessments"] == 2
 

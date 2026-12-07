@@ -77,22 +77,44 @@ def counterexample_judgment_is_relevant(row: Mapping[str, Any], *, require_valid
     return True
 
 
+def _relevant_label_valid_test_bucket(row: Mapping[str, Any]) -> str | None:
+    """How a relevant label sits relative to the headline.
+
+    ``headline`` is a truthy ``valid_test``, the axial summary's test.
+    ``false`` is the boolean false. ``missing`` is absent or any other
+    non-true value. An irrelevant judgment is not in this split.
+    """
+    if not counterexample_judgment_is_relevant(row, require_valid_test=False):
+        return None
+    if counterexample_judgment_is_relevant(row):
+        return "headline"
+    if row.get("valid_test") is False:
+        return "false"
+    return "missing"
+
+
 def summarize_counterexample_judgments(judgments: Sequence[Any]) -> dict[str, int]:
     """Counts shared by the axial summary and the experiment headline.
 
-    ``relevant_judgments`` requires ``valid_test``. ``relevant_unfiltered``
-    does not. ``valid_test_false`` counts those judgments separately, including
-    a relevant label whose test did not validate. Nothing in that split is
-    dropped.
+    ``relevant_judgments`` requires a truthy ``valid_test``.
+    ``relevant_unfiltered`` does not. For relevant labels,
+    ``relevant_unfiltered - relevant_judgments`` equals
+    ``valid_test_false + valid_test_missing``. ``valid_test_false`` is the
+    boolean false. ``valid_test_missing`` is absent or any other non-true
+    value. Irrelevant judgments stay in ``judgments`` and are not part of
+    that split.
     """
     rows = [row for row in judgments or [] if isinstance(row, Mapping) and not row.get("synthetic")]
+    buckets = [
+        _relevant_label_valid_test_bucket(row)
+        for row in rows
+    ]
     return {
         "judgments": len(rows),
-        "relevant_judgments": sum(1 for row in rows if counterexample_judgment_is_relevant(row)),
-        "relevant_unfiltered": sum(
-            1 for row in rows if counterexample_judgment_is_relevant(row, require_valid_test=False)
-        ),
-        "valid_test_false": sum(1 for row in rows if row.get("valid_test") is False),
+        "relevant_judgments": sum(1 for item in buckets if item == "headline"),
+        "relevant_unfiltered": sum(1 for item in buckets if item is not None),
+        "valid_test_false": sum(1 for item in buckets if item == "false"),
+        "valid_test_missing": sum(1 for item in buckets if item == "missing"),
     }
 _ANALYST_LABELS = (
     "analyst interprets",

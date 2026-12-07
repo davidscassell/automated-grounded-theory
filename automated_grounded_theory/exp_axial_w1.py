@@ -1408,6 +1408,7 @@ def _class_metrics() -> dict[str, Any]:
         "counterexample_relevant": None,
         "counterexample_relevant_unfiltered": None,
         "counterexample_valid_test_false": None,
+        "counterexample_valid_test_missing": None,
         "counterexample_relevance": None,
         "counterexample_relevance_unfiltered": None,
         "input_tokens": None,
@@ -1803,22 +1804,25 @@ def counterexample_relevance_by_class(
     """Calls, returned assessments, and relevant assessments stay separate.
 
     ``counterexample_relevance`` is the headline. It counts a supports,
-    contradicts, or qualifies judgment only when ``valid_test`` is set, the
-    same rule as the axial summary. ``relevant_unfiltered`` keeps the count
-    without that check. ``valid_test_false`` counts judgments whose test is
-    false, including a relevant label that the headline excludes. The
-    denominator is returned assessments and does not change. A rate is null
-    only when no assessment was returned.
+    contradicts, or qualifies judgment only when ``valid_test`` is truthy, the
+    same rule as the axial summary. ``relevant_unfiltered`` keeps that count
+    without the check. For those labels,
+    ``relevant_unfiltered - relevant_assessments`` equals
+    ``valid_test_false + valid_test_missing``. False is the boolean false.
+    Missing is absent or any other non-true value. Irrelevant judgments stay
+    in the returned denominator and are not part of that split. The
+    denominator does not change. A rate is null only when no assessment was
+    returned.
     """
-    from automated_grounded_theory.relationship_tiers import counterexample_judgment_is_relevant
+    from automated_grounded_theory.relationship_tiers import _relevant_label_valid_test_bucket
 
     by_pair = {}
     for row in round_rows:
         if isinstance(row, Mapping):
             by_pair[_pair_key(row)] = str(row.get("evidence_class") or row.get("band") or "")
     counts = {
-        CLASS_SAME: {"calls": 0, "returned": 0, "relevant": 0, "unfiltered": 0, "valid_test_false": 0},
-        CLASS_LEXICAL: {"calls": 0, "returned": 0, "relevant": 0, "unfiltered": 0, "valid_test_false": 0},
+        CLASS_SAME: {"calls": 0, "returned": 0, "relevant": 0, "unfiltered": 0, "valid_test_false": 0, "valid_test_missing": 0},
+        CLASS_LEXICAL: {"calls": 0, "returned": 0, "relevant": 0, "unfiltered": 0, "valid_test_false": 0, "valid_test_missing": 0},
     }
     if isinstance(calls_by_class, Mapping):
         for name, count in calls_by_class.items():
@@ -1834,12 +1838,16 @@ def counterexample_relevance_by_class(
         if not judgment:
             continue
         counts[evidence_class]["returned"] += 1
-        if counterexample_judgment_is_relevant(row, require_valid_test=False):
-            counts[evidence_class]["unfiltered"] += 1
-        if counterexample_judgment_is_relevant(row):
+        bucket = _relevant_label_valid_test_bucket(row)
+        if bucket is None:
+            continue
+        counts[evidence_class]["unfiltered"] += 1
+        if bucket == "headline":
             counts[evidence_class]["relevant"] += 1
-        if row.get("valid_test") is False:
+        elif bucket == "false":
             counts[evidence_class]["valid_test_false"] += 1
+        else:
+            counts[evidence_class]["valid_test_missing"] += 1
     report = {}
     for name, item in counts.items():
         returned = int(item["returned"])
@@ -1849,6 +1857,7 @@ def counterexample_relevance_by_class(
             "relevant_assessments": int(item["relevant"]),
             "relevant_unfiltered": int(item["unfiltered"]),
             "valid_test_false": int(item["valid_test_false"]),
+            "valid_test_missing": int(item["valid_test_missing"]),
             "counterexample_relevance": _relevance_rate(int(item["relevant"]), returned),
             "counterexample_relevance_unfiltered": _relevance_rate(int(item["unfiltered"]), returned),
         }
@@ -1856,12 +1865,14 @@ def counterexample_relevance_by_class(
     relevant_total = sum(item["relevant"] for item in counts.values())
     unfiltered_total = sum(item["unfiltered"] for item in counts.values())
     false_total = sum(item["valid_test_false"] for item in counts.values())
+    missing_total = sum(item["valid_test_missing"] for item in counts.values())
     report["overall"] = {
         "calls": sum(item["calls"] for item in counts.values()),
         "returned_assessments": returned_total,
         "relevant_assessments": relevant_total,
         "relevant_unfiltered": unfiltered_total,
         "valid_test_false": false_total,
+        "valid_test_missing": missing_total,
         "counterexample_relevance": _relevance_rate(relevant_total, returned_total),
         "counterexample_relevance_unfiltered": _relevance_rate(unfiltered_total, returned_total),
     }
@@ -3382,6 +3393,7 @@ def exp_axial_w1(
         metrics["by_class"][name]["counterexample_relevant"] = detail.get("relevant_assessments")
         metrics["by_class"][name]["counterexample_relevant_unfiltered"] = detail.get("relevant_unfiltered")
         metrics["by_class"][name]["counterexample_valid_test_false"] = detail.get("valid_test_false")
+        metrics["by_class"][name]["counterexample_valid_test_missing"] = detail.get("valid_test_missing")
         metrics["by_class"][name]["counterexample_relevance"] = detail.get("counterexample_relevance")
         metrics["by_class"][name]["counterexample_relevance_unfiltered"] = detail.get("counterexample_relevance_unfiltered")
     overall_detail = relevance.get("overall") if isinstance(relevance.get("overall"), Mapping) else {}
@@ -3390,6 +3402,7 @@ def exp_axial_w1(
     metrics["overall"]["counterexample_relevant"] = overall_detail.get("relevant_assessments")
     metrics["overall"]["counterexample_relevant_unfiltered"] = overall_detail.get("relevant_unfiltered")
     metrics["overall"]["counterexample_valid_test_false"] = overall_detail.get("valid_test_false")
+    metrics["overall"]["counterexample_valid_test_missing"] = overall_detail.get("valid_test_missing")
     metrics["overall"]["counterexample_relevance"] = overall_detail.get("counterexample_relevance")
     metrics["overall"]["counterexample_relevance_unfiltered"] = overall_detail.get("counterexample_relevance_unfiltered")
     examined = sum(1 for row in outcomes if row.get("status") == "successfully_examined")
