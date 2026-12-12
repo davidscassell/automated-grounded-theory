@@ -112,7 +112,7 @@ Selective: `load_category_development` → `score_candidates` → `core_checkpoi
 
 ## Exports
 
-`category_relationships.json`, `thematic_saturation.json`, and `theory_coverage.json` on an axial run. `core_candidates.json`, `theoretical_memos.json`, and `storyline.json` when those steps run. `axial_run.json` is the audit copy. Research files omit the synthetic passage.
+`category_relationships.json`, `thematic_saturation.json`, and `theory_coverage.json` on an axial run. `core_candidates.json`, `theoretical_memos.json`, and `storyline.json` when those steps run. `axial_run.json` is the audit copy. It also stores the codebook, passages, and segments, so `load_axial_export` can score selective candidates from that directory alone. A focused export beside it is not required. Research files omit the synthetic passage. An export written before those fields existed still loads, with an empty codebook, empty passages, and empty segments.
 
 ## Deferred
 

@@ -276,15 +276,13 @@ A weighted sum that picks the winner forces a core the same way a paradigm force
 
 `get_graph("selective")` reads a versioned category-development state. Relations on that state are optional. The graph does not require a node named `load_axial`. A run that never wrote relations still loads. `state_version` is checked. A missing version is read as 1.
 
-`load_category_development` → `score_candidates` → `draft_storyline` → `negative_case` → `export_selective`.
+`load_category_development` → `score_candidates` → `core_checkpoint` → `draft_memos` → `draft_storyline` → `export_selective`.
 
 Returning to evidence is a recorded cycle, `return_to_evidence`, `revise_claim`, or `researcher_edit`. The cycle names the claim ids and passage ids. Dependent rows gain `needs_review`. Their text stays. A sampling brief that needs data the corpus does not contain is a new linked run (`plan_linked_run`). The new run stores `parent_run_id` and does not rewrite the parent directory.
 
 `score_candidates` is deterministic from the category-development records. Centrality is counted twice, once for proposed relations and once for relations whose disposition is `accepted`. The two scores stay in separate fields. It writes `core_candidates` with the scores and the ids behind them. It does not set a core.
 
-`draft_storyline` is one bounded model call, or several if the candidate set does not fit, under the selective allowance. The memo `kind` is `model_memo`, `role` is `storyline_draft`, and every sentence that names a category carries ids. Missing citations flag `storyline_uncited`. The export banner says the storyline is a draft for revision.
-
-`negative_case` searches each relationship and property claim, not the storyline as a single blob. For each claim it retrieves passages inside that claim's supporting category, including the same code with an opposite consequence or another pole of the same dimension, and passages outside that support. Passages already flagged `focused_disagreement` or `tentative_few_documents` are included. They are not the whole search. The model proposes which of those passages strain the draft. Each proposal stores the span ids and the claim id. The researcher disposition (`keep_storyline`, `revise`, `set_aside`) is a later edit, default empty.
+The selective graph has no `negative_case` node. Negative-case search is the axial `counterexample_worker`, and it runs before this export is written. `core_checkpoint` records the core decision and can pause for a person. `draft_memos` writes a theoretical memo when memos are requested and otherwise continues. `draft_storyline` is one bounded model call, or several if the candidate set does not fit, under the selective allowance. The memo `kind` is `model_memo`, `role` is `storyline_draft`, and every sentence that names a category carries ids. Missing citations flag `storyline_uncited`. The export banner says the storyline is a draft for revision. `export_selective` writes `selective_run.json` and does not replace `axial_run.json`.
 
 Glaserian order, core before families, is a configuration note in section 14. It is not a second graph in the first three implementation PRs.
 
@@ -433,7 +431,7 @@ The phases follow Charmaz's order: focused recoding, then relations, then integr
 
 **PR2. Axial relations.** `aaxial_code`, the three lenses, bounded relation requests, `tentative_few_documents`, paradigm slots only when requested, Glaser family names limited to the sourced list plus researcher free text. Open-coding `relate_categories` stays stored-only.
 
-**PR3. Core, saturation, pursuit.** `aselective_code`, candidate scores, storyline draft, negative-case pass, category-level saturation log, `record_saturation_decision`, within-corpus pursuit queue, sampling brief. `judgment` remains null unless that function is called.
+**PR3. Core, saturation, pursuit.** `aselective_code`, candidate scores, storyline draft, category-level saturation log, `record_saturation_decision`, within-corpus pursuit queue, sampling brief. The shipped selective graph is `load_category_development`, `score_candidates`, `core_checkpoint`, `draft_memos`, `draft_storyline`, and `export_selective`. It has no `negative_case` node. Negative-case search is the axial counterexample worker. `judgment` remains null unless that function is called.
 
 Each PR carries its manifest keys and its incomplete-status tests before any live run is interpreted.
 

@@ -3704,6 +3704,29 @@ def axial_attrition(state: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _research_corpus(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Codebook, passages, and segments a later selective load can score.
+
+    The synthetic counterexample passage is omitted. An older export that
+    never stored this corpus still loads; the fields are empty then.
+    """
+    passages = []
+    for item in state.get("passages") or []:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("synthetic") or str(item.get("passage_id") or "") == SYNTHETIC_PASSAGE_ID:
+            continue
+        passages.append(dict(item))
+    segments = []
+    for item in state.get("segments") or []:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("synthetic") or str(item.get("passage_id") or "") == SYNTHETIC_PASSAGE_ID:
+            continue
+        segments.append(dict(item))
+    return {"codebook": _book(state.get("codebook")), "passages": passages, "segments": segments}
+
+
 def export_axial_state(state: Mapping[str, Any], directory: str | Path) -> dict[str, str]:
     place = Path(directory)
     place.mkdir(parents=True, exist_ok=True)
@@ -3719,6 +3742,7 @@ def export_axial_state(state: Mapping[str, Any], directory: str | Path) -> dict[
         paths[name] = str(path)
 
     relationships = _public_relationships(state.get("relationships") or [])
+    corpus = _research_corpus(state)
     metadata["case_identity_summary"] = summarize_case_identity(relationships)
     for row in relationships:
         stamp_focus_review(row, metadata)
@@ -3745,6 +3769,7 @@ def export_axial_state(state: Mapping[str, Any], directory: str | Path) -> dict[
                 "warnings": list(state.get("warnings") or []),
                 "prompt_log": list(state.get("prompt_log") or []),
                 "relationships": relationships,
+                **corpus,
             },
         )
     if state.get("core_candidates"):
@@ -3796,6 +3821,7 @@ def export_axial_state(state: Mapping[str, Any], directory: str | Path) -> dict[
                 "saturation": dict(state.get("saturation") or {}),
                 "coverage": dict(state.get("coverage") or {}),
                 "axial_procedure": metadata.get("axial_procedure") or {},
+                **corpus,
             },
         )
         for name in _AXIAL_EXPORT_NAMES:
@@ -9210,10 +9236,23 @@ def load_axial_export(directory: str | Path) -> dict[str, Any]:
     rows = [dict(row) for row in (candidates.get("candidates") or []) if isinstance(row, Mapping)]
     if rows:
         metadata["freeze_core_candidates"] = True
+    codebook = run.get("codebook") if isinstance(run, Mapping) else None
+    if not codebook:
+        codebook = read("codebook.json")
+    if "passages" in run and isinstance(run.get("passages"), list):
+        passages = run.get("passages")
+    else:
+        sidecar = read("passages.json")
+        passages = sidecar if isinstance(sidecar, list) else []
+    if "segments" in run and isinstance(run.get("segments"), list):
+        segments = run.get("segments")
+    else:
+        sidecar = read("coded_segments.json")
+        segments = sidecar if isinstance(sidecar, list) else []
     return {
-        "codebook": dict(run.get("codebook") or {}),
-        "passages": [dict(row) for row in (run.get("passages") or []) if isinstance(row, Mapping)],
-        "segments": [dict(row) for row in (run.get("segments") or []) if isinstance(row, Mapping)],
+        "codebook": _book(codebook),
+        "passages": [dict(row) for row in passages if isinstance(row, Mapping)],
+        "segments": [dict(row) for row in segments if isinstance(row, Mapping)],
         "relationships": [
             dict(row)
             for row in (relationships.get("relationships") or run.get("relationships") or [])
