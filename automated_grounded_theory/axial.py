@@ -727,17 +727,19 @@ def _source_mapping(source: Any) -> dict[str, Any]:
     if isinstance(source, (str, Path)):
         place = Path(source)
         directory = place.parent if place.is_file() else place
-        # A directory that still holds the focused export keeps that resume path,
-        # so an edited selection is honored. An axial or selective export with
-        # frozen core candidates, and no focused export beside it, continues
-        # core selection from those candidates.
+        # Focused files keep the focused resume path whenever they are present,
+        # including beside an axial run, so an edited selection is honored.
+        # That is the existing precedence, and it is what a focused-only
+        # directory (no axial_run.json) still uses. An axial or selective run
+        # file with no focused export loads through load_axial_export even
+        # when core_candidates.json was never written.
         focused_export = (directory / "focused_run.json").is_file() or (
             directory / "focused_selection.json"
         ).is_file()
-        axial_export = (directory / "core_candidates.json").is_file() and (
-            (directory / "selective_run.json").is_file() or (directory / "axial_run.json").is_file()
-        )
-        if directory.is_dir() and axial_export and not focused_export:
+        axial_run = (directory / "axial_run.json").is_file() or (
+            directory / "selective_run.json"
+        ).is_file()
+        if directory.is_dir() and axial_run and not focused_export:
             source = load_axial_export(directory)
         else:
             source = load_focused_export(source)
@@ -3707,21 +3709,28 @@ def axial_attrition(state: Mapping[str, Any]) -> dict[str, Any]:
 def _research_corpus(state: Mapping[str, Any]) -> dict[str, Any]:
     """Codebook, passages, and segments a later selective load can score.
 
-    The synthetic counterexample passage is omitted. An older export that
-    never stored this corpus still loads; the fields are empty then.
+    The synthetic counterexample passage is omitted, including the
+    model-facing id ``p-contrast``. An older export that never stored this
+    corpus still loads empty when no sidecar files sit beside it.
     """
     passages = []
     for item in state.get("passages") or []:
         if not isinstance(item, Mapping):
             continue
-        if item.get("synthetic") or str(item.get("passage_id") or "") == SYNTHETIC_PASSAGE_ID:
+        if item.get("synthetic") or str(item.get("passage_id") or "") in {
+            SYNTHETIC_PASSAGE_ID,
+            MODEL_CONTRAST_PASSAGE_ID,
+        }:
             continue
         passages.append(dict(item))
     segments = []
     for item in state.get("segments") or []:
         if not isinstance(item, Mapping):
             continue
-        if item.get("synthetic") or str(item.get("passage_id") or "") == SYNTHETIC_PASSAGE_ID:
+        if item.get("synthetic") or str(item.get("passage_id") or "") in {
+            SYNTHETIC_PASSAGE_ID,
+            MODEL_CONTRAST_PASSAGE_ID,
+        }:
             continue
         segments.append(dict(item))
     return {"codebook": _book(state.get("codebook")), "passages": passages, "segments": segments}
