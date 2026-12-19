@@ -140,6 +140,7 @@ from automated_grounded_theory.relationship_tiers import (
     candidate_cross_case_passages,
     case_id_of,
     citation_qualifies,
+    citation_ungrounded,
     classify_pair_evidence,
     counterexample_judgment_is_relevant,
     summarize_counterexample_judgments,
@@ -273,6 +274,7 @@ _PROCEDURE_KEYS = (
     "reread_estimate_rule",
     "condition_completeness_rule",
     "eligibility_decision_rule",
+    "citation_grounding_rule",
     "core_final_decision_rule",
     "core_match_abstention_rule",
     "core_outcome_rule",
@@ -3497,6 +3499,8 @@ def build_relationship_funnel(state: Mapping[str, Any]) -> dict[str, Any]:
         flags = {str(item) for item in (row.get("flags") or [])}
         if "hypothetical_link" in blocks or "participant_link_hypothetical" in flags:
             found.append("hypothetical_only_evidence")
+        if "quotes_not_in_cited_passage" in blocks or "quotes_not_in_cited_passage" in flags or citation_ungrounded(row):
+            found.append("quotes_not_in_cited_passage")
         ends = [item for item in (row.get("endpoint_anchoring") or []) if isinstance(item, Mapping)]
         anchored = [item for item in ends if item.get("anchored") is True or item.get("grounded") is True]
         partial = (
@@ -3607,7 +3611,9 @@ def build_relationship_funnel(state: Mapping[str, Any]) -> dict[str, Any]:
         "documents_are_not_respondents": not one_document,
         "reason_note": (
             "reviewer_rejected, insufficient_document_count, hypothetical_only_evidence, and "
-            "incomplete_review are kept independently. insufficient_document_count counts documents, "
+            "incomplete_review are kept independently. quotes_not_in_cited_passage is on the full "
+            "reason list when the cited quote does not sit in the cited passage. It is not one of "
+            "the four summary reasons. insufficient_document_count counts documents, "
             "not respondents. A row is not described as failing to reach two cases unless its document "
             "count was recorded and is short. Reconciliation fails when a count, an id list, or a status disagrees."
         ),
@@ -10000,7 +10006,12 @@ def _note_core_provisional(metadata: dict[str, Any], relationships: Sequence[Any
     eligible = [
         str(row.get("relationship_id") or "")
         for row in relationships
-        if isinstance(row, Mapping) and row.get("downstream_eligible") is True and not row.get("synthetic")
+        if (
+            isinstance(row, Mapping)
+            and row.get("downstream_eligible") is True
+            and not row.get("synthetic")
+            and not citation_ungrounded(row)
+        )
     ]
     metadata["core_eligible_relationship_count"] = len(eligible)
     metadata["core_eligible_relationship_ids"] = eligible
@@ -10042,7 +10053,8 @@ def _core_upstream_evidence_is_thin(
 
     ``pattern_supported_centrality`` is the centrality core selection uses.
     A missing value counts as zero. An eligible relationship is one the graph
-    can support, or one the row already marks ``downstream_eligible``.
+    can support, or one the row already marks ``downstream_eligible``. A row
+    whose cited quote does not sit in the cited passage is neither.
     """
     rows = [row for row in candidates if isinstance(row, Mapping)]
     if not rows:
@@ -10052,6 +10064,8 @@ def _core_upstream_evidence_is_thin(
         return False
     for row in relationships:
         if not isinstance(row, Mapping) or row.get("synthetic"):
+            continue
+        if citation_ungrounded(row):
             continue
         if row.get("downstream_eligible") is True or _graph_supported_row(row):
             return False

@@ -35,6 +35,7 @@ from automated_grounded_theory.backends import (
 )
 from automated_grounded_theory.batching import estimate_tokens
 from automated_grounded_theory.evaluation_plan import INPUT_USD_PER_MILLION, OUTPUT_USD_PER_MILLION
+from automated_grounded_theory.decision_review import CITATION_GROUNDING_RULE
 from automated_grounded_theory.records import POLICY_VERSION
 
 logger = logging.getLogger(__name__)
@@ -766,6 +767,7 @@ def startup_fingerprint(
         "policy_version": POLICY_VERSION,
         "experiment": EXPERIMENT_ID,
         "lexical_rule": LEXICAL_ELIGIBILITY_RULE,
+        "citation_grounding_rule": CITATION_GROUNDING_RULE,
     })
     return {
         "commit": _git_commit() if commit is None else str(commit),

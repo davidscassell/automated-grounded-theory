@@ -17,6 +17,7 @@ import json
 import sys
 from pathlib import Path
 
+from automated_grounded_theory.decision_review import CITATION_GROUNDING_RULE
 from automated_grounded_theory.exp_axial_w1 import (
     EXPERIMENT_ID,
     EXPERIMENT_MODEL_NAME,
@@ -74,6 +75,7 @@ def build_manifest(
             "policy_version": POLICY_VERSION,
             "experiment": EXPERIMENT_ID,
             "lexical_rule": LEXICAL_ELIGIBILITY_RULE,
+            "citation_grounding_rule": CITATION_GROUNDING_RULE,
         }),
         "prices": {
             "input_usd_per_million": FROZEN_TOKEN_PRICES["input_usd_per_million"],
