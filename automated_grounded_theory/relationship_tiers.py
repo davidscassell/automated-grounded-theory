@@ -1760,6 +1760,69 @@ def _sync_unreviewed_flag(row: dict) -> None:
     row["flags"] = flags
 
 
+_CITATION_SCOPE_DEFECTS = frozenset({"cross_passage", "cross_respondent", "unlocated"})
+_QUOTE_SCOPE_CAUSES = frozenset({
+    "quote_found_in_other_passage",
+    "quote_absent_from_corpus",
+    "quote_not_in_cited_passage",
+})
+CITATION_GROUNDING_BLOCK = "quotes_not_in_cited_passage"
+
+
+def citation_ungrounded(row: Mapping[str, Any]) -> bool:
+    """True when a cited quote does not validate the passage the row cites.
+
+    ``quotes_not_in_cited_passage`` is the flag the groundedness audit reads.
+    The same defect is a quote-scope cause of a quote found in another passage,
+    a quote absent from the corpus, or a quote that is not in the cited passage.
+    It is also ``evidence_scope`` ``cross_passage``, ``cross_respondent``, or
+    ``unlocated``, ``quotes_share_passage`` false, a quote location whose
+    ``in_cited_passage`` is false, or an endpoint whose located passage is not
+    the cited one. An endpoint the row still marks anchored with reason
+    ``quote_not_verbatim`` or ``missing_quote``, or with an explicit empty
+    quote, is the same failure. A missing quote field is not. An unverified
+    scope, with no passage check, is not.
+    A sticky ``quotes_not_in_cited_passage`` flag stays a failure after the
+    quotes are later found in the cited passage. The audit still reads that flag.
+    """
+    if not isinstance(row, Mapping):
+        return False
+    flags = {str(item) for item in (row.get("flags") or []) if str(item)}
+    if CITATION_GROUNDING_BLOCK in flags:
+        return True
+    if str(row.get("quote_scope_cause") or "") in _QUOTE_SCOPE_CAUSES:
+        return True
+    if str(row.get("evidence_scope") or row.get("citation_scope") or "") in _CITATION_SCOPE_DEFECTS:
+        return True
+    if row.get("quotes_share_passage") is False:
+        return True
+    cited = str(row.get("passage_id") or "")
+    for loc in row.get("quote_locations") or []:
+        if isinstance(loc, Mapping) and loc.get("in_cited_passage") is False:
+            return True
+    for end in row.get("endpoint_anchoring") or []:
+        if not isinstance(end, Mapping):
+            continue
+        reason = str(end.get("reason") or "")
+        if end.get("anchored") is True and reason in {"quote_not_verbatim", "missing_quote"}:
+            return True
+        # A missing quote field is not this defect. An explicit empty quote is.
+        if end.get("anchored") is True and "quote" in end and not str(end.get("quote") or "").strip():
+            return True
+        found = str(end.get("quote_passage_id") or "")
+        if cited and found and found != cited:
+            return True
+    return False
+
+
+def _sync_citation_flag(row: dict) -> None:
+    """Keep the audit flag when any citation-location defect is already recorded."""
+    if not citation_ungrounded(row):
+        return
+    flags = _unique_flags([*(row.get("flags") or []), CITATION_GROUNDING_BLOCK])
+    row["flags"] = flags
+
+
 def relationship_evidence_use(row: Mapping[str, Any]) -> str:
     """Classify a relationship for later stages.
 
@@ -1768,11 +1831,13 @@ def relationship_evidence_use(row: Mapping[str, Any]) -> str:
     An analyst-interpretation component does not change this class: the pattern
     component carries eligibility, and the analyst component stays a hypothesis.
     Rejected, empty, synthetic, unanchored, disputed, and causal-wording rows
-    are ``withheld``. A missing tier is not supported evidence. An endpoint
-    the withheld focused selection never reviewed is ``hypothesis_exploration``
-    with reason ``endpoint_unreviewed_by_focus``. An endpoint a complete
-    selection reviewed and did not raise is ``hypothesis_exploration`` with
-    reason ``endpoint_not_selected_by_focus``.
+    are ``withheld``. A missing tier is not supported evidence. A quote that
+    does not sit in the cited passage is ``hypothesis_exploration``, including
+    when both endpoints are otherwise anchored and the tier is 2 or higher.
+    An endpoint the withheld focused selection never reviewed is
+    ``hypothesis_exploration`` with reason ``endpoint_unreviewed_by_focus``.
+    An endpoint a complete selection reviewed and did not raise is
+    ``hypothesis_exploration`` with reason ``endpoint_not_selected_by_focus``.
     """
     if not isinstance(row, Mapping) or row.get("synthetic"):
         return WITHHELD_EVIDENCE
@@ -1807,6 +1872,8 @@ def relationship_evidence_use(row: Mapping[str, Any]) -> str:
         return HYPOTHESIS_EXPLORATION
     ends = [item for item in (row.get("endpoint_anchoring") or []) if isinstance(item, Mapping)]
     if ends and any(not item.get("anchored") for item in ends):
+        return HYPOTHESIS_EXPLORATION
+    if citation_ungrounded(row):
         return HYPOTHESIS_EXPLORATION
     return SUPPORTED_EVIDENCE
 
@@ -1843,9 +1910,11 @@ def assign_relationship_eligibility(row: dict) -> str:
     support a core, only when the row itself is supported evidence. A
     withheld row clears both flags. Participant and analyst components stay
     ineligible. A stamped withheld focused selection keeps an unreviewed
-    endpoint exploratory.
+    endpoint exploratory. A citation that does not sit in the cited passage
+    clears both flags and is not ``supported_evidence``.
     """
     _sync_unreviewed_flag(row)
+    _sync_citation_flag(row)
     use = relationship_evidence_use(row)
     row["evidence_use"] = use
     row_ok = use == SUPPORTED_EVIDENCE
@@ -1888,18 +1957,24 @@ def assign_relationship_eligibility(row: dict) -> str:
         if str(row.get("eligibility_reason") or "") not in _FOCUS_ENDPOINT_FLAGS:
             row["eligibility_reason"] = blocks[0]
         row["downstream_eligible"] = False
+        blocked_use = HYPOTHESIS_EXPLORATION if use != WITHHELD_EVIDENCE else use
         if isinstance(claims, dict) and isinstance(pattern, Mapping):
             pattern = dict(claims.get("pattern") or {})
             pattern["downstream_eligible"] = False
             pattern["supports_core"] = False
+            pattern["evidence_use"] = blocked_use
             claims["pattern"] = pattern
             row["claims"] = claims
         row["core_support_component"] = None
         row["downstream_condition"] = None
-        blocked_use = HYPOTHESIS_EXPLORATION if use != WITHHELD_EVIDENCE else use
         row["evidence_use"] = blocked_use
         return blocked_use
-    if row.get("eligibility_reason") in {"incomplete_condition", "hypothetical_link", "no_review_decision"}:
+    if row.get("eligibility_reason") in {
+        "incomplete_condition",
+        "hypothetical_link",
+        "no_review_decision",
+        CITATION_GROUNDING_BLOCK,
+    }:
         row.pop("eligibility_reason", None)
     if row_ok and isinstance(pattern, Mapping) and pattern.get("supports_core"):
         row["core_support_component"] = "pattern"
@@ -2140,8 +2215,10 @@ def _eligibility_blocks(row: Mapping[str, Any]) -> list[str]:
 
     An incomplete condition and a speculative counterfactual block eligibility.
     A supported pattern under a complete carried condition does not. No review
-    decision still blocks. Causal wording is a separate withhold and is not
-    one of these blocks. The list can carry more than one cause.
+    decision still blocks. A quote that does not sit in the cited passage
+    blocks, including when the tier is 2 or higher and a reviewer accepted
+    the row. Causal wording is a separate withhold and is not one of these
+    blocks. The list can carry more than one cause.
     """
     flags = {str(item) for item in (row.get("flags") or []) if str(item)}
     claims = row.get("claims") if isinstance(row.get("claims"), Mapping) else {}
@@ -2170,6 +2247,8 @@ def _eligibility_blocks(row: Mapping[str, Any]) -> list[str]:
         blocks.append("hypothetical_link")
     if not _has_review_decision(row):
         blocks.append("no_review_decision")
+    if citation_ungrounded(row):
+        blocks.insert(0, CITATION_GROUNDING_BLOCK)
     return blocks
 
 

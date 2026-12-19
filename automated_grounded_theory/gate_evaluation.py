@@ -143,6 +143,7 @@ WITHHOLDING_CAUSES = (
     "endpoint_not_selected_by_focus",
     "participant_denies_link",
     "partial_endpoint_evidence",
+    "quotes_not_in_cited_passage",
     "wording_withheld",
     "insufficient_cases",
     "omitted_oversized",
@@ -200,7 +201,21 @@ def _reviewer_rejected(row: Mapping[str, Any]) -> bool:
 
 def _cause_names(row: Mapping[str, Any], rules: Sequence[str] | None) -> set[str]:
     flags = {str(item) for item in (row.get("flags") or []) if str(item)}
-    return flags | {str(item) for item in (rules or []) if str(item)}
+    blocks = {str(item) for item in (row.get("eligibility_blocks") or []) if str(item)}
+    return flags | blocks | {str(item) for item in (rules or []) if str(item)}
+
+
+def _citation_withheld(row: Mapping[str, Any], names: set[str]) -> bool:
+    """True when the cited quote does not sit in the cited passage.
+
+    The flag, the eligibility block, and the structural citation fields are
+    the same defect. An accepted tier-2 row is still withheld for this cause.
+    """
+    if "quotes_not_in_cited_passage" in names:
+        return True
+    from automated_grounded_theory.relationship_tiers import citation_ungrounded
+
+    return citation_ungrounded(row)
 
 
 def endpoint_review_status(row: Mapping[str, Any]) -> str:
@@ -317,6 +332,8 @@ def withholding_reasons(row: Mapping[str, Any], rules: Sequence[str] | None = No
     unanchored = bool(ends) and any(not item.get("anchored") for item in ends)
     if names & _PARTIAL_CAUSE or unanchored or "acceptance_withheld" in names:
         add("partial_endpoint_evidence")
+    if _citation_withheld(row, names):
+        add("quotes_not_in_cited_passage")
     if names & _WORDING_CAUSE:
         add("wording_withheld")
     tier_n = _tier_number(row)

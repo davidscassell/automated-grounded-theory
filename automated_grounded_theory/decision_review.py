@@ -153,6 +153,9 @@ CORE_PROVENANCE_SENT_THIS_RUN = "sent_this_run"
 CONDITION_COMPLETENESS_RULE = "full_clause_or_incomplete_v1"
 # A supported pattern under a complete condition stays eligible. Speculation does not.
 ELIGIBILITY_DECISION_RULE = "observed_conditional_eligible_v1"
+# A quote that does not sit in the passage the row cites is not supported evidence.
+# Reviewer acceptance does not clear that block.
+CITATION_GROUNDING_RULE = "cited_passage_required_v1"
 # Only a final assessment may set the core. An opening abstention does not end the tournament.
 CORE_FINAL_DECISION_RULE = "final_assessment_only_v1"
 # An opening abstention ends that match. Later matches still run.
@@ -263,6 +266,8 @@ CHUNKING_CHECKPOINT_MESSAGE = (
     "or before a reused match kept the provenance it was loaded with, core usage "
     "was closed at the end of the run, a thin axial graph was noted without "
     "changing no_core_supported, or the 0.9.39 rules, "
+    "or before a quote that does not sit in the cited passage blocked downstream "
+    "eligibility, or the 0.9.47 rules, "
     "or the stored chunk plan does not match this resume. Resume cannot continue "
     "that review. Start a new run."
 )
@@ -1053,6 +1058,7 @@ def review_procedure_fields() -> dict[str, str]:
         "condition_statement_rule": CONDITION_STATEMENT_RULE,
         "condition_completeness_rule": CONDITION_COMPLETENESS_RULE,
         "eligibility_decision_rule": ELIGIBILITY_DECISION_RULE,
+        "citation_grounding_rule": CITATION_GROUNDING_RULE,
         "core_final_decision_rule": CORE_FINAL_DECISION_RULE,
         "core_match_abstention_rule": CORE_MATCH_ABSTENTION_RULE,
         "core_outcome_rule": CORE_OUTCOME_RULE,
@@ -2033,6 +2039,7 @@ def same_chunking_fingerprint(saved: Any, current: Any) -> bool:
         "condition_statement_rule": CONDITION_STATEMENT_RULE,
         "condition_completeness_rule": CONDITION_COMPLETENESS_RULE,
         "eligibility_decision_rule": ELIGIBILITY_DECISION_RULE,
+        "citation_grounding_rule": CITATION_GROUNDING_RULE,
         "core_final_decision_rule": CORE_FINAL_DECISION_RULE,
         "core_match_abstention_rule": CORE_MATCH_ABSTENTION_RULE,
         "core_outcome_rule": CORE_OUTCOME_RULE,

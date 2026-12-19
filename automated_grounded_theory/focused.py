@@ -303,6 +303,7 @@ _PROCEDURE_KEYS = (
     "reread_estimate_rule",
     "condition_completeness_rule",
     "eligibility_decision_rule",
+    "citation_grounding_rule",
     "core_final_decision_rule",
     "core_match_abstention_rule",
     "core_outcome_rule",
