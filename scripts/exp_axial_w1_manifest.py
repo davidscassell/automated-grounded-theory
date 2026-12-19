@@ -18,7 +18,9 @@ import sys
 from pathlib import Path
 
 from automated_grounded_theory.decision_review import CITATION_GROUNDING_RULE
+from automated_grounded_theory.axial import AxialError
 from automated_grounded_theory.exp_axial_w1 import (
+    DRAW_MODE_EXPLICIT,
     EXPERIMENT_ID,
     EXPERIMENT_MODEL_NAME,
     EXPERIMENT_REQUEST_TIMEOUT,
@@ -30,6 +32,8 @@ from automated_grounded_theory.exp_axial_w1 import (
     build_experiment_model,
     configured_timeout,
     experiment_model_config,
+    parse_explicit_pair_list,
+    reduce_scope,
     startup_fingerprint,
     transport_sdk_retries,
 )
@@ -46,6 +50,7 @@ def build_manifest(
     commit: str | None,
     model: str = EXPERIMENT_MODEL_NAME,
     timeout: float = EXPERIMENT_REQUEST_TIMEOUT,
+    pair_list_path: Path | None = None,
 ) -> dict:
     pinned = _git_commit() if commit is None else str(commit)
     client = build_experiment_model(model, timeout=float(timeout))
@@ -103,6 +108,19 @@ def build_manifest(
         manifest["export_manifest"] = current["export_manifest"]
         manifest["model_config"] = current["model_config"]
         manifest["source_name"] = source_path.name
+    if pair_list_path is not None:
+        scope = reduce_scope()["reduced_scope"]
+        try:
+            parsed = parse_explicit_pair_list(
+                pair_list_path,
+                same_count=int(scope["same_respondent"]),
+                lexical_count=int(scope["lexical_cross_case"]),
+            )
+        except AxialError as exc:
+            raise SystemExit(str(exc)) from exc
+        manifest["draw_mode"] = DRAW_MODE_EXPLICIT
+        manifest["pair_list_sha256"] = parsed["pair_list_sha256"]
+        manifest["pair_list_name"] = pair_list_path.name
     return manifest
 
 
@@ -113,8 +131,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--commit", help="Override the pinned commit. The default is git rev-parse HEAD.")
     parser.add_argument("--model", default=EXPERIMENT_MODEL_NAME, help="Configured model name. The default is grok-4.20-0309-non-reasoning.")
     parser.add_argument("--timeout", type=float, default=EXPERIMENT_REQUEST_TIMEOUT, help="Request timeout set on the client and recorded in model_config.")
+    parser.add_argument(
+        "--pair-list",
+        type=Path,
+        help=(
+            "Optional local explicit pair list. Records draw_mode explicit_pair_list and "
+            "the sha256 of the canonical list. Does not change prompts, eligibility_rules, "
+            "model_config, or policy_version. Omit it for a seeded-draw manifest."
+        ),
+    )
     args = parser.parse_args(argv)
-    manifest = build_manifest(args.source, commit=args.commit, model=args.model, timeout=args.timeout)
+    manifest = build_manifest(
+        args.source,
+        commit=args.commit,
+        model=args.model,
+        timeout=args.timeout,
+        pair_list_path=args.pair_list,
+    )
     text = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     if args.out is None:
         sys.stdout.write(text)

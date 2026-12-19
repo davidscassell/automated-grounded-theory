@@ -3836,6 +3836,7 @@ def export_axial_state(state: Mapping[str, Any], directory: str | Path) -> dict[
                 "saturation": dict(state.get("saturation") or {}),
                 "coverage": dict(state.get("coverage") or {}),
                 "axial_procedure": metadata.get("axial_procedure") or {},
+                "relationships": relationships,
                 **corpus,
             },
         )
@@ -9214,9 +9215,14 @@ def load_axial_export(directory: str | Path) -> dict[str, Any]:
     """Read an axial or selective export, including its frozen core candidates.
 
     ``selective_code`` on this directory continues core selection from those
-    candidates. It does not rerun focused coding or relation review. A
-    ``decision_chunk_state`` in the export is the resume plan: validated matches
-    are reused when their payload and policy fingerprints still match.
+    candidates when ``core_candidates.json`` has rows. The directory still
+    loads when that file was never written, as long as ``axial_run.json`` or
+    ``selective_run.json`` is present. Relationships come from
+    ``category_relationships.json`` when that file is present, otherwise from
+    ``selective_run.json`` or ``axial_run.json``. It does not rerun focused
+    coding or relation review. A ``decision_chunk_state`` in the export is the
+    resume plan: validated matches are reused when their payload and policy
+    fingerprints still match.
     """
     place = Path(directory)
     if place.is_file():
@@ -12454,6 +12460,14 @@ async def _record_timeout(graph, config, exc: BaseException, output_dir: str | P
 def _check_resume(saved: Mapping[str, Any], current: Mapping[str, Any], *, allow_changes: bool) -> None:
     if not same_chunking_fingerprint(saved, current):
         raise DecisionChunkingCheckpointError()
+    from automated_grounded_theory.exp_axial_w1 import explicit_draw_resume_conflict
+
+    # Seeded runs omit draw_mode. That absence still matches. An explicit
+    # pair list cannot resume into a seeded checkpoint, or into a different list.
+    # allow_changes does not override it. Retry-on-resume is unchanged.
+    draw_conflict = explicit_draw_resume_conflict(saved, current)
+    if draw_conflict:
+        raise AxialCheckpointMismatch(draw_conflict)
     differences = []
     for key in _PROCEDURE_KEYS:
         if saved.get(key) != current.get(key):

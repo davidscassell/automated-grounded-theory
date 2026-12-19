@@ -8,6 +8,29 @@ Status: opt-in. Package `policy_version` is `0.9.47`. The default axial planner,
 
 The draw uses the same category universe as axial pair planning. When a finished focused selection limits later stages to raised codes, both classes are drawn from those codes only. The codebook may be the list `load_focused_export` returns. A list is not treated as empty. `pair_universe` is `n * (n - 1) / 2` for that n. The sample is `random.Random(seed)` over each class. The default seed is 4401. The executed round is a direct seeded draw of the scope that fits the caps. It is not a prefix of the 16+8 sample. If either class has fewer pairs that meet its rule, the run stops and names the shortfall. It does not take pairs from the other class.
 
+## Explicit pair list
+
+`pair_list_path` is opt-in. Omit it and the paragraph above is the whole draw. `draw_method` stays `direct_seeded_draw`. `policy_version`, the prompts hash, and the eligibility-rules hash stay as they are. The experiment spec does not gain `draw_mode` or `pair_list_sha256`, so a seeded checkpoint still resumes.
+
+Set `pair_list_path` to a local JSON file and that file is the executed round. The seeded sampler is not called. The active counts are the scope that fits, 8 `same_respondent` and 4 `lexical_cross_case` under the frozen prices. The file is one object and nothing else:
+
+```json
+{
+  "same_respondent": [
+    {"from_id": "code-a", "to_id": "code-b"}
+  ],
+  "lexical_cross_case": [
+    {"from_id": "code-c", "to_id": "code-d"}
+  ]
+}
+```
+
+`same_respondent` has 8 objects. `lexical_cross_case` has 4. Each object has string `from_id` and `to_id`. `evidence_class` or `band` may repeat the stratum name. Any other key is rejected. The run checks the file before a model call. A duplicate, a pair already in the examined-pair history, a pair outside that stratum's eligible unexamined pool, a wrong count, or a malformed entry raises `AxialError` and names the pair. Nothing is borrowed from the other class.
+
+The report, the experiment spec on the graph checkpoint, and `fingerprints` record `draw_mode` `explicit_pair_list` and `pair_list_sha256`. The digest is SHA-256 of the canonical JSON (`sort_keys`, compact separators) of the two arrays in file order, with each pair's endpoints sorted. It is not a hash of the raw file bytes. `scripts/exp_axial_w1_manifest.py --pair-list PATH` writes the same mode and digest onto the candidate manifest and does not change `prompts`, `eligibility_rules`, `model_config`, or `policy_version`. A resume whose checkpoint has a different mode or a different digest raises `AxialCheckpointMismatch`. `allow_changes` does not override that check. Retry-on-resume is unchanged.
+
+The Python call is `exp_axial_w1(..., pair_list_path="pairs.json")`. The manifest flag is `--pair-list`.
+
 ## History and reuse
 
 The examined-pair file is a local path the caller passes. The package does not write that file and it is not part of the repository. This package does not call a `/slots` endpoint. A 404 or other error from a launcher overlay is not a package health result and is not recorded as healthy. Prior outcomes in that file are an exclusion list. A stored proposal is applied only when its request fingerprint and its policy fingerprint both match. The request fingerprint covers the evidence payload, the model, and the passage set. The policy fingerprint covers the model and every prompt, including review. A match keeps every relationship on the stored proposal. A mismatch is recorded on the reuse ledger and the pair is sent. Prior spend is `historical_expenditure`. It is not added to this run. `new_spend.calls` counts calls sent, not pairs.
@@ -70,7 +93,7 @@ Each figure is null when it was not computed. The report breaks these out for sa
 
 ## Candidate manifest
 
-`python scripts/exp_axial_w1_manifest.py --out /tmp/exp-axial-w1-candidate.json` writes a versioned candidate manifest pinned to `git rev-parse HEAD` in this package repository. `model_config` is the same object the run hashes: the configured model (`--model`, default `grok-4.20-0309-non-reasoning`), `sdk_max_retries` 0, and `--timeout` (default 300). `--source` can add an export manifest from a local file. Do not commit that file, the study export, or Muse ids. The offline gate fixture stays `tests/fixtures/exp_axial_w1_freeze.json`. Merging does not refresh it.
+`python scripts/exp_axial_w1_manifest.py --out /tmp/exp-axial-w1-candidate.json` writes a versioned candidate manifest pinned to `git rev-parse HEAD` in this package repository. `model_config` is the same object the run hashes: the configured model (`--model`, default `grok-4.20-0309-non-reasoning`), `sdk_max_retries` 0, and `--timeout` (default 300). `--source` can add an export manifest from a local file. `--pair-list` records `draw_mode` `explicit_pair_list` and `pair_list_sha256` for a local pair-list file and does not change the other fingerprints. Omit `--pair-list` and those two fields are absent. Do not commit that file, the study export, or Muse ids. The offline gate fixture stays `tests/fixtures/exp_axial_w1_freeze.json`. Merging does not refresh it.
 
 ## Startup
 

@@ -5,6 +5,11 @@ asks for the experiment. Focused rereading is not part of it. The inputs it
 reads are the caller's frozen corpus and a local examined-pair file. That file
 is never written by this package and must not be committed.
 
+``pair_list_path`` is opt-in. When it is omitted, the executed round stays the
+seeded ``select_unexamined_draw``. When it is set, that path is a local JSON
+file of the active draw counts (8 ``same_respondent`` and 4
+``lexical_cross_case`` under the frozen prices). The seeded draw is not used.
+
 No path here calls a paid or live model. The caller supplies the model. Tests
 use a fake.
 """
@@ -56,6 +61,9 @@ KILL_GUARD_USD = 0.55
 REDUCE_STEP = 4
 CLASS_SAME = "same_respondent"
 CLASS_LEXICAL = "lexical_cross_case"
+DRAW_MODE_SEEDED = "direct_seeded_draw"
+DRAW_MODE_EXPLICIT = "explicit_pair_list"
+_EXPLICIT_ENTRY_KEYS = frozenset({"from_id", "to_id", "evidence_class", "band"})
 # Quotes and rationales in review payloads are already cut at 800 characters.
 FIELD_CHAR_CAP = 800
 LEXICAL_ELIGIBILITY_RULE = "lexical_cross_case_v1"
@@ -1329,6 +1337,245 @@ def select_unexamined_draw(
         "sampled": {CLASS_SAME: same, CLASS_LEXICAL: lexical},
         "round": list(same) + list(lexical),
     }
+
+
+def _pair_label(key: tuple[str, str]) -> str:
+    return f"{key[0]} / {key[1]}"
+
+
+def canonical_explicit_pair_list(groups: Mapping[str, Sequence[Mapping[str, Any]]]) -> dict[str, list[dict[str, str]]]:
+    """File order, with each pair's endpoints sorted.
+
+    This is the object whose SHA-256 is ``pair_list_sha256``. Key order inside
+    the JSON digest follows :func:`_canonical` (``sort_keys=True``).
+    """
+    payload: dict[str, list[dict[str, str]]] = {}
+    for name in (CLASS_SAME, CLASS_LEXICAL):
+        rows = []
+        for row in groups.get(name) or []:
+            left, right = _pair_key(row)
+            rows.append({"from_id": left, "to_id": right})
+        payload[name] = rows
+    return payload
+
+
+def explicit_pair_list_sha256(groups: Mapping[str, Sequence[Mapping[str, Any]]]) -> str:
+    """SHA-256 of the canonical pair list. The raw file bytes are not hashed."""
+    return _sha(canonical_explicit_pair_list(groups))
+
+
+def _explicit_entry(row: Any, *, name: str, index: int) -> tuple[str, str]:
+    label = f"{name}[{index}]"
+    if not isinstance(row, Mapping):
+        raise AxialError(f"Explicit pair list: {label} must be an object with from_id and to_id.")
+    unknown = sorted(set(row) - _EXPLICIT_ENTRY_KEYS)
+    if unknown:
+        raise AxialError(f"Explicit pair list: {label} has unknown keys: {', '.join(unknown)}.")
+    left = row.get("from_id")
+    right = row.get("to_id")
+    if not isinstance(left, str) or not left.strip():
+        raise AxialError(f"Explicit pair list: {label} needs a non-empty string from_id.")
+    if not isinstance(right, str) or not right.strip():
+        raise AxialError(f"Explicit pair list: {label} needs a non-empty string to_id.")
+    left = left.strip()
+    right = right.strip()
+    if left == right:
+        raise AxialError(f"Explicit pair list: {label} pairs two copies of {left}.")
+    for field in ("evidence_class", "band"):
+        if field in row and str(row.get(field) or "") != name:
+            raise AxialError(
+                f"Explicit pair list: {label} {field} is {row.get(field)!r}, not {name}."
+            )
+    return _pair_key({"from_id": left, "to_id": right})
+
+
+def parse_explicit_pair_list(
+    path: str | Path,
+    *,
+    same_count: int,
+    lexical_count: int,
+) -> dict[str, Any]:
+    """Read and structurally validate an explicit pair-list file.
+
+    The file is a JSON object with exactly two keys, ``same_respondent`` and
+    ``lexical_cross_case``. Each value is a list of objects ``{"from_id",
+    "to_id"}``. Counts must match the active draw. Pool membership is checked
+    separately, against the run's export and examined-pair history.
+
+    This function does not sample and does not call a model.
+    """
+    place = Path(path)
+    if not place.is_file():
+        raise AxialError(f"Explicit pair list was not found at {place}.")
+    try:
+        payload = json.loads(place.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise AxialError(f"Explicit pair list is not JSON: {place}.") from exc
+    if not isinstance(payload, dict):
+        raise AxialError("Explicit pair list must be a JSON object.")
+    unknown = sorted(set(payload) - {CLASS_SAME, CLASS_LEXICAL})
+    if unknown:
+        raise AxialError("Explicit pair list has unknown keys: " + ", ".join(unknown) + ".")
+    missing = [name for name in (CLASS_SAME, CLASS_LEXICAL) if name not in payload]
+    if missing:
+        raise AxialError("Explicit pair list is missing " + " and ".join(missing) + ".")
+    required = {CLASS_SAME: int(same_count), CLASS_LEXICAL: int(lexical_count)}
+    groups: dict[str, list[dict[str, str]]] = {}
+    seen: dict[tuple[str, str], str] = {}
+    for name in (CLASS_SAME, CLASS_LEXICAL):
+        rows = payload.get(name)
+        if not isinstance(rows, list):
+            raise AxialError(f"Explicit pair list: {name} must be a list.")
+        if len(rows) != required[name]:
+            raise AxialError(
+                f"Explicit pair list: {name} must contain {required[name]} pairs; the file has {len(rows)}."
+            )
+        parsed = []
+        for index, row in enumerate(rows):
+            key = _explicit_entry(row, name=name, index=index)
+            if key in seen:
+                raise AxialError(
+                    f"Explicit pair list: duplicate pair {_pair_label(key)} "
+                    f"in {name} (already listed under {seen[key]})."
+                )
+            seen[key] = name
+            parsed.append({"from_id": key[0], "to_id": key[1]})
+        groups[name] = parsed
+    canonical = canonical_explicit_pair_list(groups)
+    return {
+        "path": str(place),
+        "groups": groups,
+        "canonical": canonical,
+        "pair_list_sha256": _sha(canonical),
+        "counts": dict(required),
+    }
+
+
+def _class_membership(evidence: Mapping[str, Any]) -> dict[str, set[tuple[str, str]]]:
+    """Pair keys ``classify_pair_evidence`` placed in each class, examined or not."""
+    by_class = evidence.get("by_class") if isinstance(evidence.get("by_class"), Mapping) else {}
+    found: dict[str, set[tuple[str, str]]] = {CLASS_SAME: set(), CLASS_LEXICAL: set()}
+    for name in found:
+        for row in by_class.get(name) or []:
+            if not isinstance(row, Mapping):
+                continue
+            key = _pair_key(row)
+            if key[0] and key[1]:
+                found[name].add(key)
+    return found
+
+
+def select_explicit_pair_list(
+    evidence: Mapping[str, Any],
+    examined_pairs: Sequence[Mapping[str, Any]],
+    parsed: Mapping[str, Any],
+    *,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """Turn a parsed pair list into the executed round, or raise.
+
+    Every pair must be distinct, unexamined, and in that stratum's eligible
+    pool. A failure raises ``AxialError`` and does not substitute another pair.
+    """
+    examined = {_pair_key(row) for row in examined_pairs if isinstance(row, Mapping)}
+    pools = _eligible_pools(evidence, examined)
+    pool_keys = {name: {_pair_key(row) for row in rows} for name, rows in pools.items()}
+    pool_rows = {name: {_pair_key(row): row for row in rows} for name, rows in pools.items()}
+    membership = _class_membership(evidence)
+    groups = parsed.get("groups") if isinstance(parsed.get("groups"), Mapping) else {}
+    chosen: dict[str, list[dict[str, Any]]] = {CLASS_SAME: [], CLASS_LEXICAL: []}
+    for name in (CLASS_SAME, CLASS_LEXICAL):
+        for row in groups.get(name) or []:
+            if not isinstance(row, Mapping):
+                raise AxialError(f"Explicit pair list: {name} contains a malformed entry.")
+            key = _pair_key(row)
+            label = _pair_label(key)
+            if key in examined:
+                raise AxialError(
+                    f"Explicit pair list: pair {label} is already examined and is not in "
+                    f"the eligible unexamined {name} pool."
+                )
+            if key not in pool_keys.get(name, set()):
+                other = CLASS_LEXICAL if name == CLASS_SAME else CLASS_SAME
+                if key in membership.get(other, set()) or key in pool_keys.get(other, set()):
+                    raise AxialError(
+                        f"Explicit pair list: pair {label} is not in the eligible unexamined "
+                        f"{name} pool. It is {other}."
+                    )
+                raise AxialError(
+                    f"Explicit pair list: pair {label} is not in the eligible unexamined {name} pool."
+                )
+            chosen[name].append(dict(pool_rows[name][key]))
+    lexical_report = lexical_eligibility_report(
+        evidence,
+        examined_pairs,
+        chosen[CLASS_LEXICAL],
+        required=len(chosen[CLASS_LEXICAL]),
+    )
+    if lexical_report["eligible"] is False:
+        failed = lexical_report.get("failed") or []
+        first = failed[0] if failed else {}
+        label = _pair_label((str(first.get("from_id") or ""), str(first.get("to_id") or "")))
+        raise AxialError(
+            f"Explicit pair list: pair {label} does not meet {LEXICAL_ELIGIBILITY_RULE}."
+        )
+    return {
+        "status": "selected",
+        "reason": "",
+        "seed": int(seed),
+        "shortfall": {},
+        "lexical_eligibility": lexical_report,
+        "available": {name: len(rows) for name, rows in pools.items()},
+        "sampled": chosen,
+        "round": list(chosen[CLASS_SAME]) + list(chosen[CLASS_LEXICAL]),
+        "draw_mode": DRAW_MODE_EXPLICIT,
+        "pair_list_sha256": str(parsed.get("pair_list_sha256") or ""),
+    }
+
+
+def resolve_explicit_pair_list(
+    path: str | Path,
+    evidence: Mapping[str, Any],
+    examined_pairs: Sequence[Mapping[str, Any]],
+    *,
+    same_count: int,
+    lexical_count: int,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """Parse, check the pools, and return provenance plus the executed draw."""
+    parsed = parse_explicit_pair_list(path, same_count=same_count, lexical_count=lexical_count)
+    draw = select_explicit_pair_list(evidence, examined_pairs, parsed, seed=seed)
+    return {
+        "path": parsed["path"],
+        "pair_list_sha256": parsed["pair_list_sha256"],
+        "canonical": parsed["canonical"],
+        "draw": draw,
+    }
+
+
+def explicit_draw_resume_conflict(saved: Mapping[str, Any], current: Mapping[str, Any]) -> list[str]:
+    """Refuse a resume that mixes a seeded draw with an explicit pair list.
+
+    Both sides omit ``draw_mode`` and ``pair_list_sha256`` for the seeded
+    draw. That absence is not a change, so an older seeded checkpoint still
+    resumes. A different mode or a different pair-list hash does not.
+    """
+    def stamp(procedure: Mapping[str, Any]) -> tuple[str, str]:
+        spec = procedure.get("exp_axial_w1") if isinstance(procedure.get("exp_axial_w1"), Mapping) else {}
+        if not isinstance(spec, Mapping):
+            return "", ""
+        return str(spec.get("draw_mode") or ""), str(spec.get("pair_list_sha256") or "")
+
+    saved_mode, saved_hash = stamp(saved)
+    current_mode, current_hash = stamp(current)
+    if not saved_mode and not current_mode and not saved_hash and not current_hash:
+        return []
+    conflicts = []
+    if saved_mode != current_mode:
+        conflicts.append("procedure.exp_axial_w1.draw_mode")
+    if saved_hash != current_hash:
+        conflicts.append("procedure.exp_axial_w1.pair_list_sha256")
+    return conflicts
 
 
 def _take_prefix(draw: Mapping[str, Any], same: int, lexical: int) -> list[dict[str, Any]]:
@@ -3178,6 +3425,7 @@ def exp_axial_w1(
     stream: bool = False,
     stream_total_timeout_seconds: float | None = None,
     request_timeout: float | None = None,
+    pair_list_path: str | Path | None = None,
     **axial_kwargs: Any,
 ) -> dict[str, Any]:
     """Run the experiment offline against the caller's model.
@@ -3192,6 +3440,11 @@ def exp_axial_w1(
     the wait for response headers. An omitted ``stream_total_timeout_seconds``
     is 900 seconds. The run refuses to start when that ceiling is not greater
     than the idle gap.
+
+    ``pair_list_path`` is opt-in. Omit it and the executed round stays
+    ``select_unexamined_draw``. Set it to a local JSON file of the active
+    draw counts and that file is the round. A bad file raises before a model
+    call. The five startup fingerprints are not changed either way.
     """
     if int(axial_kwargs.get("pattern_min_cases", PATTERN_MIN_CASES) or PATTERN_MIN_CASES) != PATTERN_MIN_CASES:
         raise AxialError("exp-axial-w1 does not change pattern_min_cases.")
@@ -3240,7 +3493,6 @@ def exp_axial_w1(
         pattern_min_cases=PATTERN_MIN_CASES,
     )
     universe_n = len(category_ids)
-    draw = select_unexamined_draw(evidence, history["examined_pairs"], seed=int(seed))
     relation_cap = persisted_relation_review_output_cap(
         resolve_relation_review_output_cap(configured_completion_cap(model))
     )
@@ -3249,6 +3501,20 @@ def exp_axial_w1(
         core_candidates=universe_n,
         relation_review_output_cap=relation_cap,
     )
+    explicit = None
+    if pair_list_path is None:
+        draw = select_unexamined_draw(evidence, history["examined_pairs"], seed=int(seed))
+    else:
+        scope = reduction["reduced_scope"]
+        explicit = resolve_explicit_pair_list(
+            pair_list_path,
+            evidence,
+            history["examined_pairs"],
+            same_count=int(scope["same_respondent"]),
+            lexical_count=int(scope["lexical_cross_case"]),
+            seed=int(seed),
+        )
+        draw = explicit["draw"]
     report = {
         "experiment": EXPERIMENT_ID,
         "seed": int(seed),
@@ -3269,13 +3535,26 @@ def exp_axial_w1(
             for key in ("status", "reason", "shortfall", "available", "seed", "lexical_eligibility")
             if key in draw
         },
-        "draw_method": "direct_seeded_draw",
+        "draw_method": DRAW_MODE_SEEDED if explicit is None else DRAW_MODE_EXPLICIT,
         "new_spend": {"calls": 0, "input_tokens": 0, "dollars": 0, "elapsed_seconds": 0},
         "core": _core_record(),
         "sdk_max_retries": sdk_max_retries,
         "timeout": run_timeout,
         "temperature_override": sampling["temperature_override"],
     }
+    if explicit is not None:
+        report["draw_mode"] = DRAW_MODE_EXPLICIT
+        report["pair_list_sha256"] = explicit["pair_list_sha256"]
+        report["pair_list_path"] = explicit["path"]
+        report["fingerprints"] = {
+            "commit": current["commit"],
+            "export_manifest": current["export_manifest"],
+            "model_config": current["model_config"],
+            "prompts": current["prompts"],
+            "eligibility_rules": current["eligibility_rules"],
+            "draw_mode": DRAW_MODE_EXPLICIT,
+            "pair_list_sha256": explicit["pair_list_sha256"],
+        }
     del baseline_core
     if draw["status"] != "selected":
         reason = str(draw.get("reason") or "class_shortfall")
@@ -3283,13 +3562,16 @@ def exp_axial_w1(
     scope = reduction["reduced_scope"]
     if reduction["reduced"]["fits"] is not True:
         return _close_without_calls(report, status="preflight_blocked", reason="workload_does_not_fit")
-    direct = select_unexamined_draw(
-        evidence,
-        history["examined_pairs"],
-        seed=int(seed),
-        same_count=int(scope["same_respondent"]),
-        lexical_count=int(scope["lexical_cross_case"]),
-    )
+    if explicit is None:
+        direct = select_unexamined_draw(
+            evidence,
+            history["examined_pairs"],
+            seed=int(seed),
+            same_count=int(scope["same_respondent"]),
+            lexical_count=int(scope["lexical_cross_case"]),
+        )
+    else:
+        direct = draw
     if direct["status"] != "selected":
         report["draw"] = {
             key: direct[key]
@@ -3302,15 +3584,28 @@ def exp_axial_w1(
             reason=str(direct.get("reason") or "class_shortfall"),
         )
     chosen = _with_original_cases(list(direct.get("round") or []), _endpoint_cases({**source, "codebook": book}))
-    report["executed_draw"] = {
-        "method": "direct_seeded_draw",
-        "seed": int(seed),
-        "lexical_eligibility": direct.get("lexical_eligibility"),
-        "note": (
-            "The executed round is a seeded sample of the fitting scope. "
-            "It is not a prefix of the 16+8 sample."
-        ),
-    }
+    if explicit is None:
+        report["executed_draw"] = {
+            "method": DRAW_MODE_SEEDED,
+            "seed": int(seed),
+            "lexical_eligibility": direct.get("lexical_eligibility"),
+            "note": (
+                "The executed round is a seeded sample of the fitting scope. "
+                "It is not a prefix of the 16+8 sample."
+            ),
+        }
+    else:
+        report["executed_draw"] = {
+            "method": DRAW_MODE_EXPLICIT,
+            "seed": int(seed),
+            "pair_list_sha256": explicit["pair_list_sha256"],
+            "lexical_eligibility": direct.get("lexical_eligibility"),
+            "note": (
+                "The executed round is the supplied pair list of the fitting scope. "
+                "It is not a seeded sample. draw_mode explicit_pair_list and "
+                "pair_list_sha256 distinguish it from a blind random discovery run."
+            ),
+        }
     allowances = _allowances_for(scope["same_respondent"], scope["lexical_cross_case"])
     spec = {
         "id": EXPERIMENT_ID,
@@ -3333,6 +3628,9 @@ def exp_axial_w1(
             "Quote-copy retries and schema repairs are dispatched through the accounted pool."
         ),
     }
+    if explicit is not None:
+        spec["draw_mode"] = DRAW_MODE_EXPLICIT
+        spec["pair_list_sha256"] = explicit["pair_list_sha256"]
     if relation_cap is not None:
         spec["relation_review_output_cap"] = relation_cap
     axial_kwargs.pop("provider_max_attempts", None)

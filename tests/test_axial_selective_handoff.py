@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 
 from automated_grounded_theory.axial import (
     _load_category,
@@ -95,3 +97,67 @@ def test_selective_code_accepts_an_axial_directory_without_core_candidates(tmp_p
     assert result.core_candidates
     assert {row["code_id"] for row in result.core_candidates} == {"c-pay", "c-ret"}
     assert all(row["proposed_centrality"] >= 1 for row in result.core_candidates)
+
+
+def test_selective_run_persists_relationships_for_a_selective_only_directory(tmp_path):
+    state = _axial_state()
+    state["metadata"] = {"stage": "selective"}
+    directory = tmp_path / "selective-only"
+    export_axial_state(state, directory)
+    assert (directory / "selective_run.json").is_file()
+    assert not (directory / "category_relationships.json").exists()
+    assert not (directory / "core_candidates.json").exists()
+    stored = json.loads((directory / "selective_run.json").read_text(encoding="utf-8"))
+    assert [row["relationship_id"] for row in stored["relationships"]] == ["rel-1"]
+    loaded = load_axial_export(directory)
+    assert [row["relationship_id"] for row in loaded["relationships"]] == ["rel-1"]
+    assert loaded["relationships"][0]["from_id"] == "c-pay"
+    assert loaded["relationships"][0]["to_id"] == "c-ret"
+
+
+def test_axial_to_selective_handoff_writes_relationships_on_selective_run(tmp_path):
+    from automated_grounded_theory import axial_code
+    from tests.test_v080 import FakeAxialCoder, _corpus
+
+    result = axial_code(
+        _corpus(),
+        FakeAxialCoder(),
+        seed=3,
+        max_axial_review_calls=4,
+        decision_mode="llm",
+        interrupt=False,
+        also_selective=True,
+        output_dir=tmp_path,
+    )
+    stored = json.loads((tmp_path / "selective_run.json").read_text(encoding="utf-8"))
+    expected = [
+        str(row.get("relationship_id") or "")
+        for row in result.relationships
+        if isinstance(row, dict) and not row.get("synthetic")
+    ]
+    assert expected
+    assert [row["relationship_id"] for row in stored["relationships"]] == expected
+    for name in ("category_relationships.json", "core_candidates.json", "axial_run.json"):
+        sidecar = tmp_path / name
+        if sidecar.exists():
+            sidecar.unlink()
+    loaded = load_axial_export(tmp_path)
+    assert [row["relationship_id"] for row in loaded["relationships"]] == expected
+
+
+def test_routing_docs_match_axial_only_directories():
+    root = Path(__file__).resolve().parents[1]
+    for relative in (
+        "README.md",
+        "docs/design.md",
+        "docs/design-review-fixes-0937.md",
+    ):
+        text = (root / relative).read_text(encoding="utf-8")
+        assert "even without `core_candidates.json`" in text
+    axial = (root / "docs/design-axial-0800.md").read_text(encoding="utf-8")
+    assert "`selective_run.json` includes `relationships`" in axial
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert "`selective_run.json` includes `relationships`" in readme
+    experiment = (root / "docs/exp-axial-w1.md").read_text(encoding="utf-8")
+    assert "pair_list_path" in experiment
+    assert "explicit_pair_list" in experiment
