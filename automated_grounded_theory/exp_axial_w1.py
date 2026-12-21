@@ -786,9 +786,60 @@ def startup_fingerprint(
     }
 
 
+_REQUIRED_FINGERPRINTS = ("commit", "export_manifest", "model_config", "prompts", "eligibility_rules")
+_OPTIONAL_FINGERPRINTS = ("draw_mode", "pair_list_sha256", "examined_history_sha256")
+
+
+def _fingerprint_pin(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value)
+
+
 def fingerprint_differences(frozen: Mapping[str, Any], current: Mapping[str, Any]) -> list[str]:
-    names = ("commit", "export_manifest", "model_config", "prompts", "eligibility_rules")
-    return [name for name in names if frozen.get(name) != current.get(name)]
+    """Fingerprint names that disagree.
+
+    The five startup fingerprints are always compared. ``draw_mode``,
+    ``pair_list_sha256``, and ``examined_history_sha256`` are compared when
+    the frozen manifest records a non-empty value. A seeded manifest omits
+    the draw fields. An older manifest that does not pin the examined-history
+    file omits that digest. An omitted frozen field is not a mismatch.
+    """
+    mismatched = [name for name in _REQUIRED_FINGERPRINTS if frozen.get(name) != current.get(name)]
+    for name in _OPTIONAL_FINGERPRINTS:
+        pinned = _fingerprint_pin(frozen.get(name))
+        if not pinned:
+            continue
+        if pinned != _fingerprint_pin(current.get(name)):
+            mismatched.append(name)
+    return mismatched
+
+
+def startup_preflight_fingerprints(
+    current: Mapping[str, Any],
+    *,
+    history_sha256: str,
+    pair_list_path: str | Path | None = None,
+    relation_review_output_cap: int | None = None,
+) -> dict[str, Any]:
+    """Five startup fingerprints plus the optional pins this run can stamp.
+
+    ``examined_history_sha256`` is the examined-history file this run will
+    read. ``draw_mode`` and ``pair_list_sha256`` are stamped only for an
+    explicit pair list. A frozen manifest that omits a pin does not require it.
+    """
+    stamped = dict(current)
+    stamped["examined_history_sha256"] = str(history_sha256)
+    if pair_list_path is not None:
+        scope = reduce_scope(relation_review_output_cap=relation_review_output_cap)["reduced_scope"]
+        parsed = parse_explicit_pair_list(
+            pair_list_path,
+            same_count=int(scope["same_respondent"]),
+            lexical_count=int(scope["lexical_cross_case"]),
+        )
+        stamped["draw_mode"] = DRAW_MODE_EXPLICIT
+        stamped["pair_list_sha256"] = parsed["pair_list_sha256"]
+    return stamped
 
 
 def split_preserving_ratio(total: int) -> tuple[int, int]:
@@ -1157,6 +1208,7 @@ def load_examined_history(path: str | Path) -> dict[str, Any]:
     reuse = [dict(row) for row in (payload.get("reuse") or []) if isinstance(row, Mapping)]
     return {
         "path": str(place),
+        "sha256": _sha(payload),
         "examined_pairs": examined,
         "historical_expenditure": {
             "calls": spend.get("calls"),
@@ -3444,7 +3496,10 @@ def exp_axial_w1(
     ``pair_list_path`` is opt-in. Omit it and the executed round stays
     ``select_unexamined_draw``. Set it to a local JSON file of the active
     draw counts and that file is the round. A bad file raises before a model
-    call. The five startup fingerprints are not changed either way.
+    call. The five startup fingerprints are not changed either way. A frozen
+    manifest that records ``draw_mode``, ``pair_list_sha256``, or
+    ``examined_history_sha256`` is checked before a model call. Omitting one
+    of those fields does not pin it.
     """
     if int(axial_kwargs.get("pattern_min_cases", PATTERN_MIN_CASES) or PATTERN_MIN_CASES) != PATTERN_MIN_CASES:
         raise AxialError("exp-axial-w1 does not change pattern_min_cases.")
@@ -3467,12 +3522,21 @@ def exp_axial_w1(
     sampling = apply_experiment_sampling(model, seed=int(seed))
     run_timeout = configured_timeout(model, idle)
     current = startup_fingerprint(source, model, commit=commit, timeout=run_timeout, seed=int(seed))
-    mismatched = fingerprint_differences(frozen_fingerprints, current)
+    history = load_examined_history(history_path)
+    relation_cap_for_pins = persisted_relation_review_output_cap(
+        resolve_relation_review_output_cap(configured_completion_cap(model))
+    )
+    compared = startup_preflight_fingerprints(
+        current,
+        history_sha256=str(history["sha256"]),
+        pair_list_path=pair_list_path,
+        relation_review_output_cap=relation_cap_for_pins,
+    )
+    mismatched = fingerprint_differences(frozen_fingerprints, compared)
     if mismatched:
         raise AxialError(
             "exp-axial-w1 refused to start. Frozen fingerprints differ: " + ", ".join(mismatched)
         )
-    history = load_examined_history(history_path)
     from automated_grounded_theory.relationship_tiers import selection_restricts_to_raised
 
     book = _as_book(source.get("codebook"))

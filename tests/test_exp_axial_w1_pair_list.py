@@ -18,10 +18,13 @@ from automated_grounded_theory.exp_axial_w1 import (
     explicit_draw_resume_conflict,
     explicit_pair_list_sha256,
     exp_axial_w1,
+    fingerprint_differences,
+    load_examined_history,
     parse_explicit_pair_list,
     reduce_scope,
     select_unexamined_draw,
     startup_fingerprint,
+    startup_preflight_fingerprints,
 )
 from automated_grounded_theory.records import POLICY_VERSION
 from automated_grounded_theory.relationship_tiers import classify_pair_evidence
@@ -119,11 +122,18 @@ def test_explicit_pair_list_is_the_round_and_records_its_hash(tmp_path):
     assert len(same) == 8 and len(lexical) == 4
     path = tmp_path / "pairs.json"
     _write(path, same, lexical)
+    digest = explicit_pair_list_sha256({CLASS_SAME: same, CLASS_LEXICAL: lexical})
+    pinned = {
+        **frozen,
+        "draw_mode": DRAW_MODE_EXPLICIT,
+        "pair_list_sha256": digest,
+        "examined_history_sha256": load_examined_history(history)["sha256"],
+    }
     report = exp_axial_w1(
         source,
         _RejectingCoder(),
         history_path=history,
-        frozen_fingerprints=frozen,
+        frozen_fingerprints=pinned,
         seed=4401,
         commit="offline-fixture",
         decision_mode="llm",
@@ -132,12 +142,12 @@ def test_explicit_pair_list_is_the_round_and_records_its_hash(tmp_path):
     )
     expected = [_pair_key(row) for row in same] + [_pair_key(row) for row in lexical]
     assert [_pair_key(row) for row in report["round"]] == expected
+    assert report["pair_list_sha256"] == digest
     assert expected != [_pair_key(row) for row in seeded["round"]]
     assert report["status"] == "completed"
     assert report["draw_method"] == DRAW_MODE_EXPLICIT
     assert report["draw_mode"] == DRAW_MODE_EXPLICIT
     assert report["executed_draw"]["method"] == DRAW_MODE_EXPLICIT
-    digest = explicit_pair_list_sha256({CLASS_SAME: same, CLASS_LEXICAL: lexical})
     assert report["pair_list_sha256"] == digest
     assert report["executed_draw"]["pair_list_sha256"] == digest
     assert report["fingerprints"]["draw_mode"] == DRAW_MODE_EXPLICIT
@@ -235,6 +245,8 @@ def test_manifest_records_the_pair_list_hash_only_when_asked(tmp_path):
     assert plain["prompts"] == PROMPTS
     assert plain["eligibility_rules"] == ELIGIBILITY
     assert plain["policy_version"] == "0.9.47"
+    assert plain["seed"] == 4401
+    assert "examined_history_sha256" not in plain
     recorded = module.build_manifest(None, commit="offline-fixture", pair_list_path=path)
     assert recorded["draw_mode"] == DRAW_MODE_EXPLICIT
     assert recorded["pair_list_sha256"] == explicit_pair_list_sha256({CLASS_SAME: same, CLASS_LEXICAL: lexical})
@@ -242,6 +254,103 @@ def test_manifest_records_the_pair_list_hash_only_when_asked(tmp_path):
     assert recorded["eligibility_rules"] == plain["eligibility_rules"]
     assert recorded["model_config"] == plain["model_config"]
     assert recorded["policy_version"] == plain["policy_version"]
+    history = tmp_path / "examined-history.json"
+    _history(history, [{"from_id": "s00", "to_id": "s01"}], [])
+    with_history = module.build_manifest(None, commit="offline-fixture", history_path=history)
+    assert with_history["examined_history_sha256"] == load_examined_history(history)["sha256"]
+    assert with_history["examined_history_name"] == history.name
+    assert with_history["model_config"] == plain["model_config"]
+    assert with_history["prompts"] == plain["prompts"]
+    assert with_history["eligibility_rules"] == plain["eligibility_rules"]
+    assert with_history["policy_version"] == plain["policy_version"]
+    assert "draw_mode" not in with_history
+    assert module.main([
+        "--out", str(tmp_path / "cli.json"),
+        "--commit", "offline-fixture",
+        "--seed", "4401",
+        "--examined-history", str(history),
+    ]) == 0
+    cli = json.loads((tmp_path / "cli.json").read_text(encoding="utf-8"))
+    assert cli["seed"] == 4401
+    assert cli["examined_history_sha256"] == with_history["examined_history_sha256"]
+    assert "draw_mode" not in cli
+
+
+def test_startup_fingerprint_differences_cover_pinned_draw_and_history(tmp_path):
+    source, _quotes = _corpus()
+    history, examined, frozen = _common(tmp_path, source)
+    evidence, pools = _evidence(source, examined)
+    same = list(pools[CLASS_SAME][:8])
+    lexical = list(pools[CLASS_LEXICAL][:4])
+    path = tmp_path / "pairs.json"
+    _write(path, same, lexical)
+    digest = explicit_pair_list_sha256({CLASS_SAME: same, CLASS_LEXICAL: lexical})
+    opened = startup_fingerprint(source, _RejectingCoder(), commit="offline-fixture", timeout=300, seed=4401)
+    history_sha = load_examined_history(history)["sha256"]
+    current = startup_preflight_fingerprints(opened, history_sha256=history_sha, pair_list_path=path)
+    seeded = startup_preflight_fingerprints(opened, history_sha256=history_sha)
+    matching = {
+        **opened,
+        "draw_mode": DRAW_MODE_EXPLICIT,
+        "pair_list_sha256": digest,
+        "examined_history_sha256": history_sha,
+    }
+    assert current["draw_mode"] == DRAW_MODE_EXPLICIT
+    assert current["pair_list_sha256"] == digest
+    assert current["examined_history_sha256"] == history_sha
+    assert "draw_mode" not in seeded
+    assert "pair_list_sha256" not in seeded
+    assert fingerprint_differences(matching, current) == []
+    assert fingerprint_differences(opened, current) == []
+    assert fingerprint_differences({**opened, "draw_mode": "", "examined_history_sha256": None}, current) == []
+    assert fingerprint_differences({**matching, "commit": "other"}, current) == ["commit"]
+    assert fingerprint_differences({**matching, "draw_mode": DRAW_MODE_SEEDED}, current) == ["draw_mode"]
+    assert fingerprint_differences({**matching, "pair_list_sha256": "0" * 64}, current) == ["pair_list_sha256"]
+    assert fingerprint_differences({**matching, "examined_history_sha256": "1" * 64}, current) == ["examined_history_sha256"]
+    assert fingerprint_differences(matching, seeded) == ["draw_mode", "pair_list_sha256"]
+    assert fingerprint_differences({**matching, "commit": "other", "draw_mode": "nope"}, current) == ["commit", "draw_mode"]
+
+    coder = _RejectingCoder()
+    with pytest.raises(AxialError, match="examined_history_sha256"):
+        exp_axial_w1(
+            source,
+            coder,
+            history_path=history,
+            frozen_fingerprints={**frozen, "examined_history_sha256": "1" * 64},
+            seed=4401,
+            commit="offline-fixture",
+            decision_mode="llm",
+            interrupt=False,
+            pair_list_path=path,
+        )
+    assert coder.proposal_calls == 0
+    coder = _RejectingCoder()
+    with pytest.raises(AxialError, match="pair_list_sha256"):
+        exp_axial_w1(
+            source,
+            coder,
+            history_path=history,
+            frozen_fingerprints={**frozen, "draw_mode": DRAW_MODE_EXPLICIT, "pair_list_sha256": "0" * 64},
+            seed=4401,
+            commit="offline-fixture",
+            decision_mode="llm",
+            interrupt=False,
+            pair_list_path=path,
+        )
+    assert coder.proposal_calls == 0
+    coder = _RejectingCoder()
+    with pytest.raises(AxialError, match="draw_mode"):
+        exp_axial_w1(
+            source,
+            coder,
+            history_path=history,
+            frozen_fingerprints={**frozen, "draw_mode": DRAW_MODE_EXPLICIT, "pair_list_sha256": digest},
+            seed=4401,
+            commit="offline-fixture",
+            decision_mode="llm",
+            interrupt=False,
+        )
+    assert coder.proposal_calls == 0
 
 
 def test_a_mismatched_pair_list_cannot_resume(tmp_path):

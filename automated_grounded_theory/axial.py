@@ -2824,6 +2824,9 @@ def _apply_model_relations(
         _flag_reviewer_causal_claim(row, str(decision.get("rationale") or ""))
         row["review_actor"] = "llm"
         row["reviewer_decided"] = True
+        # A timeout close can leave these on a row that a later review decides.
+        row.pop("relation_review_status", None)
+        row.pop("relation_unreviewed_reason", None)
         row["review_model"] = (audit or {}).get("model")
         history = list(row.get("review_history") or [])
         history.append(
