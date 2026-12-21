@@ -7,7 +7,10 @@ The fingerprint scheme matches a startup fingerprint: JSON with
 package repository, not the process working directory.
 
 Do not commit a study export, and do not commit Muse ids. ``--source`` adds
-an export manifest from a local file. Leave that output uncommitted.
+an export manifest from a local file. ``--seed`` defaults to 4401 and is part
+of ``model_config``. ``--examined-history`` records the canonical sha256 of a
+local examined-pair file and does not change ``model_config``. Leave that
+output uncommitted.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from pathlib import Path
 from automated_grounded_theory.decision_review import CITATION_GROUNDING_RULE
 from automated_grounded_theory.axial import AxialError
 from automated_grounded_theory.exp_axial_w1 import (
+    DEFAULT_SEED,
     DRAW_MODE_EXPLICIT,
     EXPERIMENT_ID,
     EXPERIMENT_MODEL_NAME,
@@ -29,9 +33,11 @@ from automated_grounded_theory.exp_axial_w1 import (
     _all_prompts,
     _git_commit,
     _sha,
+    apply_experiment_sampling,
     build_experiment_model,
     configured_timeout,
     experiment_model_config,
+    load_examined_history,
     parse_explicit_pair_list,
     reduce_scope,
     startup_fingerprint,
@@ -51,11 +57,14 @@ def build_manifest(
     model: str = EXPERIMENT_MODEL_NAME,
     timeout: float = EXPERIMENT_REQUEST_TIMEOUT,
     pair_list_path: Path | None = None,
+    history_path: Path | None = None,
+    seed: int = DEFAULT_SEED,
 ) -> dict:
     pinned = _git_commit() if commit is None else str(commit)
     client = build_experiment_model(model, timeout=float(timeout))
     recorded_timeout = configured_timeout(client, float(timeout))
-    model_config = _sha(experiment_model_config(client, timeout=recorded_timeout))
+    apply_experiment_sampling(client, seed=int(seed))
+    model_config = _sha(experiment_model_config(client, timeout=recorded_timeout, seed=int(seed)))
     manifest = {
         "candidate_manifest_version": CANDIDATE_MANIFEST_VERSION,
         "experiment": EXPERIMENT_ID,
@@ -93,18 +102,26 @@ def build_manifest(
         "export_manifest": None,
         "model_config": model_config,
         "temperature": 0.0,
-        "seed": 4401,
+        "seed": int(seed),
         "note": (
             "Pinned to the package repository HEAD. model_config uses the configured model, "
-            "sdk_max_retries 0, and the request timeout, the same object the runtime hashes. "
-            "Do not commit a study export or Muse ids. Pass --source only for a local uncommitted manifest."
+            "sdk_max_retries 0, the request timeout, and the seed, the same object the runtime hashes. "
+            "--seed defaults to 4401. --examined-history records examined_history_sha256 and does not "
+            "change model_config. Do not commit a study export or Muse ids. "
+            "Pass --source only for a local uncommitted manifest."
         ),
     }
     if source_path is not None:
         payload = json.loads(source_path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             raise SystemExit("--source must be a JSON object.")
-        current = startup_fingerprint(payload, client, commit=pinned, timeout=recorded_timeout)
+        current = startup_fingerprint(
+            payload,
+            client,
+            commit=pinned,
+            timeout=recorded_timeout,
+            seed=int(seed),
+        )
         manifest["export_manifest"] = current["export_manifest"]
         manifest["model_config"] = current["model_config"]
         manifest["source_name"] = source_path.name
@@ -121,6 +138,13 @@ def build_manifest(
         manifest["draw_mode"] = DRAW_MODE_EXPLICIT
         manifest["pair_list_sha256"] = parsed["pair_list_sha256"]
         manifest["pair_list_name"] = pair_list_path.name
+    if history_path is not None:
+        try:
+            loaded = load_examined_history(history_path)
+        except AxialError as exc:
+            raise SystemExit(str(exc)) from exc
+        manifest["examined_history_sha256"] = loaded["sha256"]
+        manifest["examined_history_name"] = history_path.name
     return manifest
 
 
@@ -131,6 +155,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--commit", help="Override the pinned commit. The default is git rev-parse HEAD.")
     parser.add_argument("--model", default=EXPERIMENT_MODEL_NAME, help="Configured model name. The default is grok-4.20-0309-non-reasoning.")
     parser.add_argument("--timeout", type=float, default=EXPERIMENT_REQUEST_TIMEOUT, help="Request timeout set on the client and recorded in model_config.")
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help="Draw seed recorded on the manifest and in model_config. The default is 4401.",
+    )
+    parser.add_argument(
+        "--examined-history",
+        type=Path,
+        help=(
+            "Optional local examined-pair history. Records examined_history_sha256, "
+            "the sha256 of the canonical JSON object. Does not change prompts, "
+            "eligibility_rules, model_config, or policy_version. Omit it and the field is absent."
+        ),
+    )
     parser.add_argument(
         "--pair-list",
         type=Path,
@@ -147,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
         model=args.model,
         timeout=args.timeout,
         pair_list_path=args.pair_list,
+        history_path=args.examined_history,
+        seed=args.seed,
     )
     text = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     if args.out is None:

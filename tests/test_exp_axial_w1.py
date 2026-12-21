@@ -251,7 +251,7 @@ class _RejectingCoder(FakeAxialCoder):
             "provider_500", "provider_429", "provider_502", "provider_503", "provider_400",
             "provider_timeout", "provider_connection", "provider_at_5", "provider_proposal_11", "relation_error",
             "counter_500", "counter_503", "counter_connection", "timeout_then_counter",
-            "relation_timeout",
+            "relation_timeout", "timeout_after_one_proposal",
         }:
             from langchain_core.runnables import RunnableLambda
 
@@ -280,6 +280,9 @@ class _RejectingCoder(FakeAxialCoder):
                         code = int(parent.mode.rsplit("_", 1)[-1])
                         error = RuntimeError(f"HTTP {code}")
                         error.status_code = code
+                elif parent.mode == "timeout_after_one_proposal" and name == "AxialProposalBatch" and parent.proposal_calls >= 1 and parent.proposal_timeouts == 0:
+                    parent.proposal_timeouts += 1
+                    error = TimeoutError("timed out")
                 elif parent.mode == "timeout_then_counter" and name == "AxialProposalBatch" and parent.proposal_timeouts == 0:
                     parent.proposal_timeouts += 1
                     error = TimeoutError("timed out")
@@ -1878,6 +1881,7 @@ def test_candidate_manifest_pins_the_package_head(tmp_path):
     assert str(payload["model_name"]).startswith("ChatXAI:")
     assert payload["sdk_max_retries"] == 0
     assert payload["timeout"] == 300
+    assert payload["seed"] == 4401
     assert payload["export_manifest"] is None
     assert "unspecified" not in out.read_text(encoding="utf-8")
     assert payload["prices"]["input_usd_per_million"] == 1.25
@@ -1938,11 +1942,12 @@ def test_chatxai_transport_sends_one_request_when_the_server_errors():
         thread.join(timeout=2)
 
 
-def test_manifest_model_config_matches_a_real_chatxai_client():
+def test_manifest_model_config_matches_a_real_chatxai_client(tmp_path):
     import importlib.util
 
     from automated_grounded_theory.exp_axial_w1 import (
         _sha,
+        apply_experiment_sampling,
         build_experiment_model,
         configured_timeout,
         experiment_model_config,
@@ -1960,9 +1965,35 @@ def test_manifest_model_config_matches_a_real_chatxai_client():
     runtime = _sha(experiment_model_config(client, timeout=configured_timeout(client, 300)))
     manifest = build_manifest(None, commit="offline-fixture")
     assert manifest["model_config"] == runtime
+    assert manifest["seed"] == 4401
     assert str(manifest["model_name"]).startswith("ChatXAI:")
     assert manifest["sdk_max_retries"] == 0
     assert manifest["timeout"] == 300
+    shifted = build_manifest(None, commit="offline-fixture", seed=4402)
+    assert shifted["seed"] == 4402
+    assert shifted["model_config"] != manifest["model_config"]
+    apply_experiment_sampling(client, seed=4402)
+    assert shifted["model_config"] == _sha(experiment_model_config(client, timeout=configured_timeout(client, 300), seed=4402))
+    assert shifted["prompts"] == manifest["prompts"]
+    assert shifted["eligibility_rules"] == manifest["eligibility_rules"]
+    assert shifted["policy_version"] == manifest["policy_version"]
+    source, _quotes = _corpus()
+    source_path = tmp_path / "source.json"
+    source_path.write_text(json.dumps(source), encoding="utf-8")
+    from automated_grounded_theory.exp_axial_w1 import startup_fingerprint
+
+    sourced = build_manifest(source_path, commit="offline-fixture", seed=4402)
+    current = startup_fingerprint(
+        source,
+        client,
+        commit="offline-fixture",
+        timeout=sourced["timeout"],
+        seed=4402,
+    )
+    assert sourced["seed"] == 4402
+    assert sourced["model_config"] == current["model_config"]
+    assert module.main(["--out", str(tmp_path / "cli.json"), "--commit", "offline-fixture", "--seed", "7"]) == 0
+    assert json.loads((tmp_path / "cli.json").read_text(encoding="utf-8"))["seed"] == 7
 
 
 def test_a_quote_copy_retry_does_not_consume_the_last_proposal(tmp_path):
@@ -2438,6 +2469,54 @@ def test_proposal_and_counterexample_timeouts_finish_on_the_second_resume(tmp_pa
             assert str(row.get("reason") or "") != "review_error"
     timeouts = [item for item in finished["provider_error_history"] if item.get("reason") == "provider_error_timeout"]
     assert {item.get("stage") for item in timeouts} >= {"axial_proposal", "axial_counterexample"}
+
+
+def test_a_proposal_timeout_does_not_leave_unreviewed_fields_after_resume(tmp_path):
+    """A timeout close marks rows unreviewed. The reviewed export drops those fields."""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    source, history, frozen = _offline_common(tmp_path)
+    coder = _RejectingCoder(mode="timeout_after_one_proposal")
+    saver = InMemorySaver()
+    stopped_dir = tmp_path / "stopped"
+    finished_dir = tmp_path / "finished"
+    common = dict(
+        history_path=history,
+        frozen_fingerprints=frozen,
+        seed=4401,
+        commit="offline-fixture",
+        decision_mode="llm",
+        interrupt=False,
+        checkpointer=saver,
+        thread_id="timeout-then-reviewed",
+    )
+    stopped = exp_axial_w1(source, coder, output_dir=stopped_dir, **common)
+    assert stopped["status"] == "incomplete"
+    assert stopped["reason"] == "provider_error_timeout"
+    stopped_rows = [row for row in stopped["result"].relationships if not row.get("synthetic")]
+    assert stopped_rows
+    assert all(row.get("relation_review_status") == "unreviewed" for row in stopped_rows)
+    assert all(row.get("relation_unreviewed_reason") == "provider_error_timeout" for row in stopped_rows)
+    assert stopped["result"].metadata.get("relation_unreviewed_rows")
+    stopped_export = json.loads((stopped_dir / "category_relationships.json").read_text(encoding="utf-8"))
+    assert any(
+        row.get("relation_review_status") == "unreviewed"
+        and row.get("relation_unreviewed_reason") == "provider_error_timeout"
+        for row in stopped_export["relationships"]
+    )
+    finished = exp_axial_w1(source, coder, resuming=True, output_dir=finished_dir, **common)
+    reviewed = [row for row in finished["result"].relationships if not row.get("synthetic")]
+    assert reviewed
+    assert all(row.get("reviewer_decided") is True for row in reviewed)
+    assert not finished["result"].metadata.get("relation_unreviewed_rows")
+    assert all("relation_review_status" not in row and "relation_unreviewed_reason" not in row for row in reviewed)
+    exported = json.loads((finished_dir / "category_relationships.json").read_text(encoding="utf-8"))
+    exported_rows = [row for row in exported["relationships"] if not row.get("synthetic")]
+    assert exported_rows
+    assert all(row.get("reviewer_decided") is True for row in exported_rows)
+    assert all("relation_review_status" not in row and "relation_unreviewed_reason" not in row for row in exported_rows)
+    run_export = json.loads((finished_dir / "axial_run.json").read_text(encoding="utf-8"))
+    assert not run_export["metadata"].get("relation_unreviewed_rows")
 
 
 def _ceiling_after_timeout(monkeypatch, tmp_path, *, calls=None, tokens=None):
