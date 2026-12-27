@@ -101,7 +101,12 @@ def test_default_round_matches_the_seeded_sampler_and_records_no_pair_list(tmp_p
     assert report["executed_draw"]["method"] == DRAW_MODE_SEEDED
     assert "draw_mode" not in report
     assert "pair_list_sha256" not in report
-    assert "fingerprints" not in report
+    assert report["fingerprints"]["draw_mode"] == DRAW_MODE_SEEDED
+    assert report["fingerprints"]["pair_list_sha256"] == ""
+    assert report["fingerprints"]["examined_history_sha256"] == load_examined_history(history)["sha256"]
+    assert report["freeze_verification"]["kind"] == "legacy"
+    assert report["freeze_verification"]["fully_verified"] is False
+    assert "examined_history_sha256" in report["freeze_verification"]["missing_pins"]
     spec = report["result"].metadata["procedure"]["exp_axial_w1"]
     assert "draw_mode" not in spec
     assert "pair_list_sha256" not in spec
@@ -152,6 +157,7 @@ def test_explicit_pair_list_is_the_round_and_records_its_hash(tmp_path):
     assert report["executed_draw"]["pair_list_sha256"] == digest
     assert report["fingerprints"]["draw_mode"] == DRAW_MODE_EXPLICIT
     assert report["fingerprints"]["pair_list_sha256"] == digest
+    assert report["fingerprints"]["examined_history_sha256"] == load_examined_history(history)["sha256"]
     assert report["fingerprints"]["prompts"] == PROMPTS
     assert report["fingerprints"]["eligibility_rules"] == ELIGIBILITY
     assert set(report["fingerprints"]) >= _FINGERPRINT_KEYS
@@ -298,8 +304,8 @@ def test_startup_fingerprint_differences_cover_pinned_draw_and_history(tmp_path)
     assert current["draw_mode"] == DRAW_MODE_EXPLICIT
     assert current["pair_list_sha256"] == digest
     assert current["examined_history_sha256"] == history_sha
-    assert "draw_mode" not in seeded
-    assert "pair_list_sha256" not in seeded
+    assert seeded["draw_mode"] == DRAW_MODE_SEEDED
+    assert seeded["pair_list_sha256"] == ""
     assert fingerprint_differences(matching, current) == []
     assert fingerprint_differences(opened, current) == []
     assert fingerprint_differences({**opened, "draw_mode": "", "examined_history_sha256": None}, current) == []
