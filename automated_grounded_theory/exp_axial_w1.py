@@ -91,12 +91,18 @@ COLAB_RUNTIME = "llama.cpp"
 COLAB_RUNTIME_VERSION = "b12189"
 COLAB_IDLE_TIMEOUT = 900.0
 COLAB_STREAM_TOTAL_TIMEOUT = 1800.0
+COLAB_MAX_TOKENS = 2048
+COLAB_PRICE_MODE = "notional"
+COLAB_REAL_SPEND_USD = 0.0
+COLAB_SERVER_LABEL = "llama.cpp (OpenAI-compatible, via ngrok)"
+COLAB_EXTRA_BODY = {"chat_template_kwargs": {"enable_thinking": False}}
 COLAB_MODEL_IDENTITY = {
     "weights": COLAB_MODEL_WEIGHTS,
     "runtime": COLAB_RUNTIME,
     "runtime_version": COLAB_RUNTIME_VERSION,
     "alias": COLAB_MODEL_ALIAS,
 }
+RUNTIME_PROFILE_COLAB = "colab"
 CANDIDATE_MANIFEST_VERSION_LEGACY = 1
 CANDIDATE_MANIFEST_VERSION_COMPLETE = 2
 FREEZE_KIND_COMPLETE = "complete"
@@ -364,6 +370,8 @@ def build_experiment_model(
     client: str = "xai",
     base_url: str | None = None,
     identity: Mapping[str, Any] | None = None,
+    max_tokens: int | None = None,
+    colab_overlay: Mapping[str, Any] | None = None,
 ) -> Any:
     """A chat client configured offline. This does not call a provider.
 
@@ -373,8 +381,9 @@ def build_experiment_model(
     non-streaming client. ``timeout`` is the client timeout. On a streamed
     client it is the idle gap. An omitted ``stream_total_timeout_seconds`` is
     900 seconds, and that ceiling must be greater than the idle gap.
-    ``identity`` is recorded on the instance and checked against a freeze
-    that pins it. It is not part of ``model_config``.
+    ``identity`` is a caller-declared identity. It is not a probe of the
+    server's weights, and it is not part of ``model_config``.
+    ``colab_overlay`` adds the launcher fields the streamed Colab freeze hashes.
     """
     kind = str(client or "xai").strip().lower()
     kwargs: dict[str, Any] = {
@@ -383,6 +392,8 @@ def build_experiment_model(
         "max_retries": 2,
         "timeout": float(timeout),
     }
+    if max_tokens is not None:
+        kwargs["max_tokens"] = int(max_tokens)
     if base_url:
         kwargs["base_url"] = str(base_url)
     if kind == "openai":
@@ -408,6 +419,8 @@ def build_experiment_model(
         apply_experiment_stream(model, False)
     if identity:
         note_experiment_model_identity(model, identity)
+    if colab_overlay:
+        note_colab_runtime_overlay(model, colab_overlay)
     return model
 
 
@@ -440,7 +453,11 @@ def experiment_model_identity(model: Any) -> dict[str, str] | None:
 
 
 def normalize_model_identity(identity: Mapping[str, Any] | None) -> dict[str, str] | None:
-    """Canonical identity object, or None when nothing was recorded."""
+    """Canonical declared identity, or None when nothing was recorded.
+
+    This is the identity the caller declared. It is not a check of the
+    weights the server actually loaded.
+    """
     if not isinstance(identity, Mapping):
         return None
     recorded = {
@@ -452,6 +469,106 @@ def normalize_model_identity(identity: Mapping[str, Any] | None) -> dict[str, st
     if not any(recorded.values()):
         return None
     return recorded
+
+
+def normalize_endpoint_base_url(url: str) -> str:
+    """``scheme://host/path`` with userinfo, query, and fragment removed."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    text = str(url or "").strip()
+    if not text:
+        raise AxialError("Colab endpoint base_url is required.")
+    parts = urlsplit(text)
+    if not parts.scheme or not parts.netloc:
+        raise AxialError("Colab endpoint base_url must be scheme://host/path.")
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    path = parts.path or ""
+    return urlunsplit((parts.scheme, host, path, "", ""))
+
+
+def normalize_colab_runtime_overlay(overlay: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Canonical Colab overlay hashed into ``model_config``, or None."""
+    if not isinstance(overlay, Mapping):
+        return None
+    endpoint_in = overlay.get("endpoint") if isinstance(overlay.get("endpoint"), Mapping) else overlay
+    base_url = endpoint_in.get("base_url") if isinstance(endpoint_in, Mapping) else None
+    if not base_url:
+        raise AxialError("Colab runtime overlay needs endpoint.base_url.")
+    headers = endpoint_in.get("extra_header_names") if isinstance(endpoint_in, Mapping) else None
+    if headers is None:
+        headers = overlay.get("extra_header_names") or []
+    names = [str(item) for item in headers]
+    extra_body = endpoint_in.get("extra_body") if isinstance(endpoint_in, Mapping) else None
+    if extra_body is None:
+        extra_body = overlay.get("extra_body")
+    if extra_body is None:
+        extra_body = dict(COLAB_EXTRA_BODY)
+    if not isinstance(extra_body, Mapping):
+        raise AxialError("Colab endpoint extra_body must be an object.")
+    server = ""
+    if isinstance(endpoint_in, Mapping):
+        server = str(endpoint_in.get("server") or overlay.get("server") or COLAB_SERVER_LABEL)
+    price_mode = str(overlay.get("price_mode") or COLAB_PRICE_MODE)
+    if price_mode not in {"notional", "zero"}:
+        raise AxialError("Colab price_mode must be 'notional' or 'zero'.")
+    spend = overlay.get("real_spend_usd")
+    if spend is None:
+        spend = COLAB_REAL_SPEND_USD
+    return {
+        "endpoint": {
+            "base_url": normalize_endpoint_base_url(str(base_url)),
+            "extra_header_names": names,
+            "extra_body": dict(extra_body),
+            "server": server or COLAB_SERVER_LABEL,
+        },
+        "price_mode": price_mode,
+        "real_spend_usd": float(spend),
+    }
+
+
+def note_colab_runtime_overlay(model: Any, overlay: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Attach the Colab launcher fields that ``experiment_model_config`` hashes."""
+    recorded = normalize_colab_runtime_overlay(overlay) if overlay is not None else None
+    if model is None or isinstance(model, str):
+        return recorded
+    if recorded is None:
+        try:
+            object.__delattr__(model, "_agt_colab_runtime_overlay")
+        except Exception:
+            pass
+        return None
+    object.__setattr__(model, "_agt_colab_runtime_overlay", dict(recorded))
+    return recorded
+
+
+def colab_runtime_overlay(model: Any) -> dict[str, Any] | None:
+    """Overlay attached by :func:`note_colab_runtime_overlay`, if any."""
+    if model is None or isinstance(model, str):
+        return None
+    from automated_grounded_theory.backends import _model_attr
+
+    raw = _model_attr(model, "_agt_colab_runtime_overlay", None)
+    return normalize_colab_runtime_overlay(raw) if isinstance(raw, Mapping) else None
+
+
+def colab_experiment_model_config(
+    model: Any,
+    *,
+    timeout: float | None,
+    seed: int = DEFAULT_SEED,
+    overlay: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """``experiment_model_config`` plus the Colab launcher overlay.
+
+    The launcher wraps the base object with ``endpoint``, ``price_mode``, and
+    ``real_spend_usd``. This function is that wrap. The endpoint comes from
+    the caller. This package does not hard-code a host.
+    """
+    if overlay is not None:
+        note_colab_runtime_overlay(model, overlay)
+    return experiment_model_config(model, timeout=timeout, seed=seed)
 
 
 class _StreamingStructuredRunnable:
@@ -832,6 +949,11 @@ def experiment_model_config(model: Any, *, timeout: float | None, seed: int = DE
         total = experiment_stream_total_timeout(model)
         if total is not None:
             config["stream_total_timeout_seconds"] = total
+    overlay = colab_runtime_overlay(model)
+    if overlay is not None:
+        config["endpoint"] = dict(overlay["endpoint"])
+        config["price_mode"] = overlay["price_mode"]
+        config["real_spend_usd"] = overlay["real_spend_usd"]
     return config
 
 
@@ -889,6 +1011,9 @@ _FREEZE_SETTING_KEYS = (
     "model",
     "model_name",
     "client",
+    "runtime_profile",
+    "max_tokens",
+    "price_mode",
 )
 
 
@@ -1014,6 +1139,13 @@ def missing_complete_pins(frozen: Mapping[str, Any] | None) -> list[str]:
             missing.append(name)
         if name == "examined_history_sha256" and not _fingerprint_pin(value):
             missing.append(name)
+    if str(raw.get("runtime_profile") or "") == RUNTIME_PROFILE_COLAB:
+        identity = normalize_model_identity(raw.get("model_identity") if isinstance(raw.get("model_identity"), Mapping) else None)
+        if identity is None:
+            missing.append("model_identity")
+        overlay = raw.get("colab_runtime") if isinstance(raw.get("colab_runtime"), Mapping) else None
+        if overlay is None:
+            missing.append("colab_runtime")
     return missing
 
 
@@ -1071,14 +1203,14 @@ def resolve_frozen_runtime_settings(
     stream: bool = False,
     request_timeout: float | None = None,
     stream_total_timeout_seconds: float | None = None,
-    seed: int = DEFAULT_SEED,
+    seed: int | None = DEFAULT_SEED,
 ) -> dict[str, Any]:
     """Apply settings a freeze recorded, and refuse a caller value that disagrees.
 
     A freeze that records streaming turns streaming on when the caller left
     the default. An explicit caller timeout, ceiling, or seed that disagrees
-    with the freeze is refused. An omitted caller timeout or ceiling takes
-    the frozen value.
+    with the freeze is refused. An omitted caller timeout, ceiling, or seed
+    takes the frozen value. An omitted seed with no frozen seed is 4401.
     """
     recorded = collect_frozen_settings(frozen)
     resolved_stream = bool(stream)
@@ -1107,10 +1239,10 @@ def resolve_frozen_runtime_settings(
                 f"freeze {frozen_total:g}, run {float(stream_total_timeout_seconds):g}."
             )
         resolved_total = frozen_total
-    resolved_seed = int(seed)
+    resolved_seed = DEFAULT_SEED if seed is None else int(seed)
     if "seed" in recorded:
         frozen_seed = int(recorded["seed"])
-        if int(seed) != frozen_seed:
+        if seed is not None and int(seed) != frozen_seed:
             raise AxialError(
                 "exp-axial-w1 refused to start. Frozen seed differs: "
                 f"freeze {frozen_seed}, run {int(seed)}."
@@ -1178,12 +1310,13 @@ def verify_frozen_inputs(
     *,
     history_path: str | Path,
     pair_list_path: str | Path | None = None,
-    seed: int = DEFAULT_SEED,
+    seed: int | None = None,
     commit: str | None = None,
     stream: bool = False,
     request_timeout: float | None = None,
     stream_total_timeout_seconds: float | None = None,
     model_identity: Mapping[str, Any] | None = None,
+    colab_overlay: Mapping[str, Any] | None = None,
     relation_review_output_cap: int | None = None,
     prepare: bool = True,
 ) -> dict[str, Any]:
@@ -1203,6 +1336,19 @@ def verify_frozen_inputs(
     """
     if model_identity is not None:
         note_experiment_model_identity(model, model_identity)
+    recorded_overlay = None
+    raw_frozen = _mapping_or_empty(frozen)
+    if isinstance(raw_frozen.get("colab_runtime"), Mapping):
+        recorded_overlay = raw_frozen.get("colab_runtime")
+    if colab_overlay is not None:
+        note_colab_runtime_overlay(model, colab_overlay)
+    if recorded_overlay is not None:
+        current_overlay = colab_runtime_overlay(model)
+        expected_overlay = normalize_colab_runtime_overlay(recorded_overlay)
+        if current_overlay != expected_overlay:
+            raise AxialError(
+                "exp-axial-w1 refused to start. Frozen fingerprints differ: colab_runtime"
+            )
     resolved = resolve_frozen_runtime_settings(
         frozen,
         stream=stream,
@@ -3945,13 +4091,14 @@ def exp_axial_w1(
     frozen_fingerprints: Mapping[str, Any],
     baseline_core: Mapping[str, Any] | None = None,
     token_prices: Mapping[str, Any] | None = None,
-    seed: int = DEFAULT_SEED,
+    seed: int | None = None,
     commit: str | None = None,
     stream: bool = False,
     stream_total_timeout_seconds: float | None = None,
     request_timeout: float | None = None,
     pair_list_path: str | Path | None = None,
     model_identity: Mapping[str, Any] | None = None,
+    colab_overlay: Mapping[str, Any] | None = None,
     **axial_kwargs: Any,
 ) -> dict[str, Any]:
     """Run the experiment offline against the caller's model.
@@ -3987,12 +4134,13 @@ def exp_axial_w1(
         model,
         history_path=history_path,
         pair_list_path=pair_list_path,
-        seed=int(seed),
+        seed=seed,
         commit=commit,
         stream=bool(stream),
         request_timeout=request_timeout,
         stream_total_timeout_seconds=stream_total_timeout_seconds,
         model_identity=model_identity,
+        colab_overlay=colab_overlay,
         prepare=True,
     )
     runtime = verified["runtime"]

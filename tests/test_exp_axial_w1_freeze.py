@@ -346,17 +346,22 @@ def test_manifest_records_the_colab_stream_setup(tmp_path):
     history = tmp_path / "examined-history.json"
     _history(history, [{"from_id": "s00", "to_id": "s01"}], [])
     source, _quotes = _corpus()
+    source_path = tmp_path / "source.json"
+    source_path.write_text(json.dumps(source), encoding="utf-8")
     pools = _evidence(source, [{"from_id": "s00", "to_id": "s01"}])
     pair_path = tmp_path / "pairs.json"
     _write(pair_path, list(pools[CLASS_SAME][:8]), list(pools[CLASS_LEXICAL][:4]))
     out = tmp_path / "colab.json"
+    endpoint = "https://colab-freeze.invalid/v1"
     assert module.main([
         "--out", str(out),
         "--commit", "offline-fixture",
         "--colab",
         "--seed", "4401",
+        "--source", str(source_path),
         "--pair-list", str(pair_path),
         "--examined-history", str(history),
+        "--endpoint-base-url", endpoint,
     ]) == 0
     payload = json.loads(out.read_text(encoding="utf-8"))
     assert payload["candidate_manifest_version"] == 2
@@ -376,8 +381,22 @@ def test_manifest_records_the_colab_stream_setup(tmp_path):
     assert payload["fingerprints"]["examined_history_sha256"] == load_examined_history(history)["sha256"]
     assert payload["fingerprints"]["pair_list_sha256"] == payload["pair_list_sha256"]
     assert set(payload["fingerprints"]) == set(COMPLETE_FINGERPRINTS)
-    from automated_grounded_theory.exp_axial_w1 import build_experiment_model, configured_timeout, _sha
+    from automated_grounded_theory.exp_axial_w1 import (
+        COLAB_MAX_TOKENS,
+        build_experiment_model,
+        colab_experiment_model_config,
+        configured_timeout,
+        _sha,
+    )
 
+    overlay = payload["colab_runtime"]
+    assert overlay["endpoint"]["base_url"] == endpoint
+    assert overlay["price_mode"] == "notional"
+    assert overlay["real_spend_usd"] == 0.0
+    assert payload["max_tokens"] == COLAB_MAX_TOKENS
+    assert payload["runtime_profile"] == "colab"
+    assert payload["export_manifest"]
+    assert "not a verification" in payload["model_identity_note"]
     client = build_experiment_model(
         COLAB_MODEL_ALIAS,
         timeout=COLAB_IDLE_TIMEOUT,
@@ -385,13 +404,42 @@ def test_manifest_records_the_colab_stream_setup(tmp_path):
         stream_total_timeout_seconds=COLAB_STREAM_TOTAL_TIMEOUT,
         client="openai",
         identity=COLAB_MODEL_IDENTITY,
+        max_tokens=COLAB_MAX_TOKENS,
+        colab_overlay=overlay,
     )
-    runtime = _sha(experiment_model_config(client, timeout=configured_timeout(client, COLAB_IDLE_TIMEOUT), seed=4401))
+    runtime = _sha(colab_experiment_model_config(client, timeout=configured_timeout(client, COLAB_IDLE_TIMEOUT), seed=4401))
     assert payload["model_config"] == runtime
-    plain = module.build_manifest(None, commit="offline-fixture")
-    assert plain["candidate_manifest_version"] == 1
-    assert plain["model"] == "grok-4.20-0309-non-reasoning"
-    assert "freeze_kind" not in plain
+    bare = build_experiment_model(
+        COLAB_MODEL_ALIAS,
+        timeout=COLAB_IDLE_TIMEOUT,
+        stream=True,
+        stream_total_timeout_seconds=COLAB_STREAM_TOTAL_TIMEOUT,
+        client="openai",
+        identity=COLAB_MODEL_IDENTITY,
+    )
+    assert _sha(experiment_model_config(bare, timeout=configured_timeout(bare, COLAB_IDLE_TIMEOUT), seed=4401)) != runtime
+    seeded = tmp_path / "colab-seeded.json"
+    assert module.main([
+        "--out", str(seeded),
+        "--commit", "offline-fixture",
+        "--colab",
+        "--source", str(source_path),
+        "--examined-history", str(history),
+        "--endpoint-base-url", endpoint,
+    ]) == 0
+    seeded_payload = json.loads(seeded.read_text(encoding="utf-8"))
+    assert seeded_payload["draw_mode"] == DRAW_MODE_SEEDED
+    assert seeded_payload["pair_list_sha256"] is None
+    with pytest.raises(SystemExit, match="--source"):
+        module.build_manifest(None, commit="offline-fixture", history_path=history)
+    with pytest.raises(SystemExit, match="conflicts"):
+        module.main([
+            "--colab",
+            "--timeout", "300",
+            "--source", str(source_path),
+            "--examined-history", str(history),
+            "--endpoint-base-url", endpoint,
+        ])
 
 
 def test_frozen_colab_settings_are_enforced_at_runtime(tmp_path):
@@ -529,3 +577,49 @@ def test_resume_refuses_an_inconsistent_history_fingerprint(tmp_path):
     )
     assert resumed["result"].interrupted is True
     assert resumed["fingerprints"]["examined_history_sha256"] == paused["fingerprints"]["examined_history_sha256"]
+
+
+def test_an_omitted_seed_takes_the_frozen_seed(tmp_path):
+    source, _quotes = _corpus()
+    history = tmp_path / "examined-history.json"
+    examined = [{"from_id": "s00", "to_id": "s01"}]
+    _history(history, examined, [])
+    pair_path = _pair_file(tmp_path, source, examined)
+    manifest, _coder = _complete_freeze(source, history, pair_path, seed=4401)
+    report = exp_axial_w1(
+        source,
+        _RejectingCoder(),
+        history_path=history,
+        frozen_fingerprints=manifest,
+        commit="offline-fixture",
+        decision_mode="human",
+        interrupt=False,
+        pair_list_path=pair_path,
+    )
+    assert report["seed"] == 4401
+    assert report["freeze_verification"]["fully_verified"] is True
+
+
+def test_a_complete_colab_freeze_without_declared_identity_is_refused(tmp_path):
+    source, _quotes = _corpus()
+    history = tmp_path / "examined-history.json"
+    examined = [{"from_id": "s00", "to_id": "s01"}]
+    _history(history, examined, [])
+    pair_path = _pair_file(tmp_path, source, examined)
+    manifest, _coder = _complete_freeze(source, history, pair_path)
+    manifest["runtime_profile"] = "colab"
+    manifest.pop("model_identity", None)
+    coder = _RejectingCoder()
+    with pytest.raises(AxialError, match="model_identity"):
+        exp_axial_w1(
+            source,
+            coder,
+            history_path=history,
+            frozen_fingerprints=manifest,
+            seed=4401,
+            commit="offline-fixture",
+            decision_mode="human",
+            interrupt=False,
+            pair_list_path=pair_path,
+        )
+    assert coder.proposal_calls == 0

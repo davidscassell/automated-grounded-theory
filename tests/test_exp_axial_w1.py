@@ -1865,12 +1865,34 @@ def test_exp_axial_w1_integration_gate(tmp_path):
 def test_candidate_manifest_pins_the_package_head(tmp_path):
     import subprocess
 
+    source, _quotes = _corpus()
+    source_path = tmp_path / "source.json"
+    source_path.write_text(json.dumps(source), encoding="utf-8")
+    history = tmp_path / "examined-history.json"
+    _history(history, [], [])
     out = tmp_path / "exp-axial-w1-candidate.json"
-    subprocess.check_call([sys.executable, "scripts/exp_axial_w1_manifest.py", "--out", str(out)], cwd=Path.cwd())
+    refused = subprocess.run(
+        [sys.executable, "scripts/exp_axial_w1_manifest.py", "--out", str(tmp_path / "incomplete.json")],
+        cwd=Path.cwd(),
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode != 0
+    subprocess.check_call(
+        [
+            sys.executable,
+            "scripts/exp_axial_w1_manifest.py",
+            "--out", str(out),
+            "--source", str(source_path),
+            "--examined-history", str(history),
+        ],
+        cwd=Path.cwd(),
+    )
     payload = json.loads(out.read_text(encoding="utf-8"))
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     frozen = json.loads(Path("tests/fixtures/exp_axial_w1_freeze.json").read_text(encoding="utf-8"))
-    assert payload["candidate_manifest_version"] == 1
+    assert payload["candidate_manifest_version"] == 2
+    assert payload["freeze_kind"] == "complete"
     assert payload["experiment"] == "exp-axial-w1"
     assert payload["commit"] == head
     assert payload["fingerprint_scheme"]["digest"] == "sha256"
@@ -1882,7 +1904,9 @@ def test_candidate_manifest_pins_the_package_head(tmp_path):
     assert payload["sdk_max_retries"] == 0
     assert payload["timeout"] == 300
     assert payload["seed"] == 4401
-    assert payload["export_manifest"] is None
+    assert payload["export_manifest"]
+    assert payload["examined_history_sha256"]
+    assert set(payload["fingerprints"]) >= {"commit", "export_manifest", "model_config", "prompts", "eligibility_rules", "draw_mode", "pair_list_sha256", "examined_history_sha256"}
     assert "unspecified" not in out.read_text(encoding="utf-8")
     assert payload["prices"]["input_usd_per_million"] == 1.25
     assert payload["prices"]["output_usd_per_million"] == 2.50
@@ -1961,15 +1985,20 @@ def test_manifest_model_config_matches_a_real_chatxai_client(tmp_path):
     spec.loader.exec_module(module)
     build_manifest = module.build_manifest
 
+    source, _quotes = _corpus()
+    source_path = tmp_path / "source.json"
+    source_path.write_text(json.dumps(source), encoding="utf-8")
+    history = tmp_path / "examined-history.json"
+    _history(history, [], [])
     client = build_experiment_model()
     runtime = _sha(experiment_model_config(client, timeout=configured_timeout(client, 300)))
-    manifest = build_manifest(None, commit="offline-fixture")
+    manifest = build_manifest(source_path, commit="offline-fixture", history_path=history)
     assert manifest["model_config"] == runtime
     assert manifest["seed"] == 4401
     assert str(manifest["model_name"]).startswith("ChatXAI:")
     assert manifest["sdk_max_retries"] == 0
     assert manifest["timeout"] == 300
-    shifted = build_manifest(None, commit="offline-fixture", seed=4402)
+    shifted = build_manifest(source_path, commit="offline-fixture", history_path=history, seed=4402)
     assert shifted["seed"] == 4402
     assert shifted["model_config"] != manifest["model_config"]
     apply_experiment_sampling(client, seed=4402)
@@ -1977,12 +2006,9 @@ def test_manifest_model_config_matches_a_real_chatxai_client(tmp_path):
     assert shifted["prompts"] == manifest["prompts"]
     assert shifted["eligibility_rules"] == manifest["eligibility_rules"]
     assert shifted["policy_version"] == manifest["policy_version"]
-    source, _quotes = _corpus()
-    source_path = tmp_path / "source.json"
-    source_path.write_text(json.dumps(source), encoding="utf-8")
     from automated_grounded_theory.exp_axial_w1 import startup_fingerprint
 
-    sourced = build_manifest(source_path, commit="offline-fixture", seed=4402)
+    sourced = build_manifest(source_path, commit="offline-fixture", history_path=history, seed=4402)
     current = startup_fingerprint(
         source,
         client,
@@ -1992,7 +2018,13 @@ def test_manifest_model_config_matches_a_real_chatxai_client(tmp_path):
     )
     assert sourced["seed"] == 4402
     assert sourced["model_config"] == current["model_config"]
-    assert module.main(["--out", str(tmp_path / "cli.json"), "--commit", "offline-fixture", "--seed", "7"]) == 0
+    assert module.main([
+        "--out", str(tmp_path / "cli.json"),
+        "--commit", "offline-fixture",
+        "--seed", "7",
+        "--source", str(source_path),
+        "--examined-history", str(history),
+    ]) == 0
     assert json.loads((tmp_path / "cli.json").read_text(encoding="utf-8"))["seed"] == 7
 
 
