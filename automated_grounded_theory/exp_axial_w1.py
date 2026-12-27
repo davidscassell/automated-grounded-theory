@@ -81,6 +81,32 @@ EXPERIMENT_REQUEST_TIMEOUT = 300.0
 # It is used only when it is greater than the idle gap. A client timeout of
 # 900 or more has to pass a greater ceiling; the run refuses to start otherwise.
 EXPERIMENT_STREAM_TOTAL_TIMEOUT = 900.0
+# Streamed Colab freeze. The alias is the name the OpenAI-compatible client
+# sends. The weights file and llama.cpp build are recorded beside that alias
+# and checked at runtime. They are not folded into ``model_config``, so an
+# older Colab freeze that hashed only the client settings still matches.
+COLAB_MODEL_ALIAS = "coding-model"
+COLAB_MODEL_WEIGHTS = "Huihui-Qwen3.8-27B-abliterated-UD-Q5_K_XL.gguf"
+COLAB_RUNTIME = "llama.cpp"
+COLAB_RUNTIME_VERSION = "b12189"
+COLAB_IDLE_TIMEOUT = 900.0
+COLAB_STREAM_TOTAL_TIMEOUT = 1800.0
+COLAB_MAX_TOKENS = 2048
+COLAB_PRICE_MODE = "notional"
+COLAB_REAL_SPEND_USD = 0.0
+COLAB_SERVER_LABEL = "llama.cpp (OpenAI-compatible, via ngrok)"
+COLAB_EXTRA_BODY = {"chat_template_kwargs": {"enable_thinking": False}}
+COLAB_MODEL_IDENTITY = {
+    "weights": COLAB_MODEL_WEIGHTS,
+    "runtime": COLAB_RUNTIME,
+    "runtime_version": COLAB_RUNTIME_VERSION,
+    "alias": COLAB_MODEL_ALIAS,
+}
+RUNTIME_PROFILE_COLAB = "colab"
+CANDIDATE_MANIFEST_VERSION_LEGACY = 1
+CANDIDATE_MANIFEST_VERSION_COMPLETE = 2
+FREEZE_KIND_COMPLETE = "complete"
+FREEZE_KIND_LEGACY = "legacy"
 DEFAULT_REQUEST_TIMEOUT = EXPERIMENT_REQUEST_TIMEOUT
 FROZEN_TOKEN_PRICES = {
     "input_usd_per_million": INPUT_USD_PER_MILLION,
@@ -341,17 +367,49 @@ def build_experiment_model(
     api_key: str = "offline-no-call",
     stream: bool = False,
     stream_total_timeout_seconds: float | None = None,
+    client: str = "xai",
+    base_url: str | None = None,
+    identity: Mapping[str, Any] | None = None,
+    max_tokens: int | None = None,
+    colab_overlay: Mapping[str, Any] | None = None,
 ) -> Any:
-    """A real ChatXAI client configured offline. This does not call the API.
+    """A chat client configured offline. This does not call a provider.
 
-    ``stream`` defaults to false. The default client and its fingerprint stay
-    the non-streaming client. ``timeout`` is the client timeout. On a streamed
+    ``client`` is ``xai`` (the default ChatXAI client) or ``openai`` (an
+    OpenAI-compatible client, including a local llama.cpp server). ``stream``
+    defaults to false. The default client and its fingerprint stay the
+    non-streaming client. ``timeout`` is the client timeout. On a streamed
     client it is the idle gap. An omitted ``stream_total_timeout_seconds`` is
     900 seconds, and that ceiling must be greater than the idle gap.
+    ``identity`` is a caller-declared identity. It is not a probe of the
+    server's weights, and it is not part of ``model_config``.
+    ``colab_overlay`` adds the launcher fields the streamed Colab freeze hashes.
     """
-    from langchain_xai import ChatXAI
+    kind = str(client or "xai").strip().lower()
+    kwargs: dict[str, Any] = {
+        "model": name,
+        "api_key": api_key,
+        "max_retries": 2,
+        "timeout": float(timeout),
+    }
+    if max_tokens is not None:
+        kwargs["max_tokens"] = int(max_tokens)
+    if base_url:
+        kwargs["base_url"] = str(base_url)
+    if kind == "openai":
+        try:
+            from langchain_openai import ChatOpenAI
+        except ImportError as exc:
+            raise AxialError(
+                "exp-axial-w1 needs langchain-openai to build an OpenAI-compatible client."
+            ) from exc
+        model = ChatOpenAI(**kwargs)
+    elif kind == "xai":
+        from langchain_xai import ChatXAI
 
-    model = ChatXAI(model=name, api_key=api_key, max_retries=2, timeout=float(timeout))
+        model = ChatXAI(**kwargs)
+    else:
+        raise AxialError(f"Unknown experiment client {client!r}. Use 'xai' or 'openai'.")
     force_sdk_max_retries(model, timeout=float(timeout))
     apply_experiment_sampling(model, seed=DEFAULT_SEED)
     if stream:
@@ -359,7 +417,158 @@ def build_experiment_model(
         apply_experiment_stream(model, True, idle_timeout=float(timeout), total_timeout=total)
     else:
         apply_experiment_stream(model, False)
+    if identity:
+        note_experiment_model_identity(model, identity)
+    if colab_overlay:
+        note_colab_runtime_overlay(model, colab_overlay)
     return model
+
+
+def note_experiment_model_identity(model: Any, identity: Mapping[str, Any] | None) -> dict[str, str] | None:
+    """Attach the weights, runtime, and alias a freeze can pin.
+
+    The chat client's model name is often only the alias. The GGUF file and
+    the llama.cpp build are not otherwise visible to the fingerprint.
+    """
+    recorded = normalize_model_identity(identity)
+    if model is None or isinstance(model, str):
+        return recorded
+    if recorded is None:
+        try:
+            object.__delattr__(model, "_agt_model_identity")
+        except Exception:
+            pass
+        return None
+    object.__setattr__(model, "_agt_model_identity", dict(recorded))
+    return recorded
+
+
+def experiment_model_identity(model: Any) -> dict[str, str] | None:
+    """Identity attached by :func:`note_experiment_model_identity`, if any."""
+    if model is None or isinstance(model, str):
+        return None
+    from automated_grounded_theory.backends import _model_attr
+
+    return normalize_model_identity(_model_attr(model, "_agt_model_identity", None))
+
+
+def normalize_model_identity(identity: Mapping[str, Any] | None) -> dict[str, str] | None:
+    """Canonical declared identity, or None when nothing was recorded.
+
+    This is the identity the caller declared. It is not a check of the
+    weights the server actually loaded.
+    """
+    if not isinstance(identity, Mapping):
+        return None
+    recorded = {
+        "weights": str(identity.get("weights") or identity.get("model_file") or "").strip(),
+        "runtime": str(identity.get("runtime") or "").strip(),
+        "runtime_version": str(identity.get("runtime_version") or "").strip(),
+        "alias": str(identity.get("alias") or identity.get("model_alias") or "").strip(),
+    }
+    if not any(recorded.values()):
+        return None
+    return recorded
+
+
+def normalize_endpoint_base_url(url: str) -> str:
+    """``scheme://host/path`` with userinfo, query, and fragment removed."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    text = str(url or "").strip()
+    if not text:
+        raise AxialError("Colab endpoint base_url is required.")
+    parts = urlsplit(text)
+    if not parts.scheme or not parts.netloc:
+        raise AxialError("Colab endpoint base_url must be scheme://host/path.")
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    path = parts.path or ""
+    return urlunsplit((parts.scheme, host, path, "", ""))
+
+
+def normalize_colab_runtime_overlay(overlay: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Canonical Colab overlay hashed into ``model_config``, or None."""
+    if not isinstance(overlay, Mapping):
+        return None
+    endpoint_in = overlay.get("endpoint") if isinstance(overlay.get("endpoint"), Mapping) else overlay
+    base_url = endpoint_in.get("base_url") if isinstance(endpoint_in, Mapping) else None
+    if not base_url:
+        raise AxialError("Colab runtime overlay needs endpoint.base_url.")
+    headers = endpoint_in.get("extra_header_names") if isinstance(endpoint_in, Mapping) else None
+    if headers is None:
+        headers = overlay.get("extra_header_names") or []
+    names = [str(item) for item in headers]
+    extra_body = endpoint_in.get("extra_body") if isinstance(endpoint_in, Mapping) else None
+    if extra_body is None:
+        extra_body = overlay.get("extra_body")
+    if extra_body is None:
+        extra_body = dict(COLAB_EXTRA_BODY)
+    if not isinstance(extra_body, Mapping):
+        raise AxialError("Colab endpoint extra_body must be an object.")
+    server = ""
+    if isinstance(endpoint_in, Mapping):
+        server = str(endpoint_in.get("server") or overlay.get("server") or COLAB_SERVER_LABEL)
+    price_mode = str(overlay.get("price_mode") or COLAB_PRICE_MODE)
+    if price_mode not in {"notional", "zero"}:
+        raise AxialError("Colab price_mode must be 'notional' or 'zero'.")
+    spend = overlay.get("real_spend_usd")
+    if spend is None:
+        spend = COLAB_REAL_SPEND_USD
+    return {
+        "endpoint": {
+            "base_url": normalize_endpoint_base_url(str(base_url)),
+            "extra_header_names": names,
+            "extra_body": dict(extra_body),
+            "server": server or COLAB_SERVER_LABEL,
+        },
+        "price_mode": price_mode,
+        "real_spend_usd": float(spend),
+    }
+
+
+def note_colab_runtime_overlay(model: Any, overlay: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Attach the Colab launcher fields that ``experiment_model_config`` hashes."""
+    recorded = normalize_colab_runtime_overlay(overlay) if overlay is not None else None
+    if model is None or isinstance(model, str):
+        return recorded
+    if recorded is None:
+        try:
+            object.__delattr__(model, "_agt_colab_runtime_overlay")
+        except Exception:
+            pass
+        return None
+    object.__setattr__(model, "_agt_colab_runtime_overlay", dict(recorded))
+    return recorded
+
+
+def colab_runtime_overlay(model: Any) -> dict[str, Any] | None:
+    """Overlay attached by :func:`note_colab_runtime_overlay`, if any."""
+    if model is None or isinstance(model, str):
+        return None
+    from automated_grounded_theory.backends import _model_attr
+
+    raw = _model_attr(model, "_agt_colab_runtime_overlay", None)
+    return normalize_colab_runtime_overlay(raw) if isinstance(raw, Mapping) else None
+
+
+def colab_experiment_model_config(
+    model: Any,
+    *,
+    timeout: float | None,
+    seed: int = DEFAULT_SEED,
+    overlay: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """``experiment_model_config`` plus the Colab launcher overlay.
+
+    The launcher wraps the base object with ``endpoint``, ``price_mode``, and
+    ``real_spend_usd``. This function is that wrap. The endpoint comes from
+    the caller. This package does not hard-code a host.
+    """
+    if overlay is not None:
+        note_colab_runtime_overlay(model, overlay)
+    return experiment_model_config(model, timeout=timeout, seed=seed)
 
 
 class _StreamingStructuredRunnable:
@@ -740,6 +949,11 @@ def experiment_model_config(model: Any, *, timeout: float | None, seed: int = DE
         total = experiment_stream_total_timeout(model)
         if total is not None:
             config["stream_total_timeout_seconds"] = total
+    overlay = colab_runtime_overlay(model)
+    if overlay is not None:
+        config["endpoint"] = dict(overlay["endpoint"])
+        config["price_mode"] = overlay["price_mode"]
+        config["real_spend_usd"] = overlay["real_spend_usd"]
     return config
 
 
@@ -788,6 +1002,19 @@ def startup_fingerprint(
 
 _REQUIRED_FINGERPRINTS = ("commit", "export_manifest", "model_config", "prompts", "eligibility_rules")
 _OPTIONAL_FINGERPRINTS = ("draw_mode", "pair_list_sha256", "examined_history_sha256")
+COMPLETE_FINGERPRINTS = _REQUIRED_FINGERPRINTS + _OPTIONAL_FINGERPRINTS
+_FREEZE_SETTING_KEYS = (
+    "stream",
+    "timeout",
+    "stream_total_timeout_seconds",
+    "seed",
+    "model",
+    "model_name",
+    "client",
+    "runtime_profile",
+    "max_tokens",
+    "price_mode",
+)
 
 
 def _fingerprint_pin(value: Any) -> str:
@@ -801,9 +1028,12 @@ def fingerprint_differences(frozen: Mapping[str, Any], current: Mapping[str, Any
 
     The five startup fingerprints are always compared. ``draw_mode``,
     ``pair_list_sha256``, and ``examined_history_sha256`` are compared when
-    the frozen manifest records a non-empty value. A seeded manifest omits
+    the frozen mapping records a non-empty value. A seeded manifest omits
     the draw fields. An older manifest that does not pin the examined-history
     file omits that digest. An omitted frozen field is not a mismatch.
+
+    This helper is the legacy comparison. A complete structured freeze is
+    checked by :func:`verify_frozen_inputs`, which requires every pin.
     """
     mismatched = [name for name in _REQUIRED_FINGERPRINTS if frozen.get(name) != current.get(name)]
     for name in _OPTIONAL_FINGERPRINTS:
@@ -815,6 +1045,119 @@ def fingerprint_differences(frozen: Mapping[str, Any], current: Mapping[str, Any
     return mismatched
 
 
+def _mapping_or_empty(value: Any) -> dict[str, Any]:
+    return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _freeze_sources(frozen: Mapping[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Split a freeze into the raw object, the fingerprints block, and top-level pins."""
+    raw = _mapping_or_empty(frozen)
+    block = _mapping_or_empty(raw.get("fingerprints"))
+    return raw, block, raw
+
+
+def _pin_from_freeze(raw: Mapping[str, Any], block: Mapping[str, Any], name: str) -> tuple[bool, Any]:
+    """Return whether ``name`` is pinned, preferring the fingerprints block.
+
+    Recent Colab manifests stored only the five base keys in ``fingerprints``
+    and left ``examined_history_sha256`` at the top level. A top-level pin
+    still counts. An omitted field is not a pin.
+    """
+    if name in block:
+        return True, block.get(name)
+    if name in raw and name != "fingerprints":
+        value = raw.get(name)
+        if name in _OPTIONAL_FINGERPRINTS and not _fingerprint_pin(value) and name != "pair_list_sha256":
+            if value is None or value == "":
+                return False, None
+        if name in _REQUIRED_FINGERPRINTS or name in _OPTIONAL_FINGERPRINTS:
+            return True, value
+    return False, None
+
+
+def freeze_kind(frozen: Mapping[str, Any] | None) -> str:
+    """``complete`` for a structured freeze, otherwise ``legacy``."""
+    raw = _mapping_or_empty(frozen)
+    if str(raw.get("freeze_kind") or "") == FREEZE_KIND_COMPLETE:
+        return FREEZE_KIND_COMPLETE
+    try:
+        version = int(raw.get("candidate_manifest_version") or 0)
+    except (TypeError, ValueError):
+        version = 0
+    if version >= CANDIDATE_MANIFEST_VERSION_COMPLETE:
+        return FREEZE_KIND_COMPLETE
+    raw_pins, block, _top = _freeze_sources(raw)
+    present = []
+    for name in COMPLETE_FINGERPRINTS:
+        pinned, _value = _pin_from_freeze(raw_pins, block, name)
+        if pinned:
+            present.append(name)
+    if set(present) >= set(COMPLETE_FINGERPRINTS):
+        return FREEZE_KIND_COMPLETE
+    return FREEZE_KIND_LEGACY
+
+
+def collect_frozen_pins(frozen: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Every pin the freeze actually records, from the block or the top level."""
+    raw, block, _top = _freeze_sources(frozen)
+    pins: dict[str, Any] = {}
+    for name in COMPLETE_FINGERPRINTS:
+        pinned, value = _pin_from_freeze(raw, block, name)
+        if pinned:
+            pins[name] = value
+    return pins
+
+
+def collect_frozen_settings(frozen: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Stream, timeout, seed, and identity recorded on a candidate manifest."""
+    raw = _mapping_or_empty(frozen)
+    settings: dict[str, Any] = {}
+    for name in _FREEZE_SETTING_KEYS:
+        if name in raw and raw.get(name) is not None:
+            settings[name] = raw.get(name)
+    identity = normalize_model_identity(raw.get("model_identity") if isinstance(raw.get("model_identity"), Mapping) else None)
+    if identity is not None:
+        settings["model_identity"] = identity
+    return settings
+
+
+def missing_complete_pins(frozen: Mapping[str, Any] | None) -> list[str]:
+    """Complete-freeze pins that are absent. ``pair_list_sha256`` may be null."""
+    raw, block, _top = _freeze_sources(frozen)
+    missing = []
+    for name in COMPLETE_FINGERPRINTS:
+        pinned, value = _pin_from_freeze(raw, block, name)
+        if not pinned:
+            missing.append(name)
+            continue
+        if name == "pair_list_sha256":
+            continue
+        if name == "draw_mode" and not _fingerprint_pin(value):
+            missing.append(name)
+            continue
+        if name != "pair_list_sha256" and name in _REQUIRED_FINGERPRINTS and not _fingerprint_pin(value):
+            missing.append(name)
+        if name == "examined_history_sha256" and not _fingerprint_pin(value):
+            missing.append(name)
+    if str(raw.get("runtime_profile") or "") == RUNTIME_PROFILE_COLAB:
+        identity = normalize_model_identity(raw.get("model_identity") if isinstance(raw.get("model_identity"), Mapping) else None)
+        if identity is None:
+            missing.append("model_identity")
+        overlay = raw.get("colab_runtime") if isinstance(raw.get("colab_runtime"), Mapping) else None
+        if overlay is None:
+            missing.append("colab_runtime")
+    return missing
+
+
+def complete_fingerprint_differences(frozen_pins: Mapping[str, Any], current: Mapping[str, Any]) -> list[str]:
+    """Every complete pin, including a seeded freeze whose pair-list digest is empty."""
+    mismatched = []
+    for name in COMPLETE_FINGERPRINTS:
+        if _fingerprint_pin(frozen_pins.get(name)) != _fingerprint_pin(current.get(name)):
+            mismatched.append(name)
+    return mismatched
+
+
 def startup_preflight_fingerprints(
     current: Mapping[str, Any],
     *,
@@ -822,11 +1165,11 @@ def startup_preflight_fingerprints(
     pair_list_path: str | Path | None = None,
     relation_review_output_cap: int | None = None,
 ) -> dict[str, Any]:
-    """Five startup fingerprints plus the optional pins this run can stamp.
+    """Five startup fingerprints plus the draw and history pins this run stamps.
 
     ``examined_history_sha256`` is the examined-history file this run will
-    read. ``draw_mode`` and ``pair_list_sha256`` are stamped only for an
-    explicit pair list. A frozen manifest that omits a pin does not require it.
+    read. ``draw_mode`` is always the effective mode. ``pair_list_sha256`` is
+    the canonical list digest for an explicit list, otherwise empty.
     """
     stamped = dict(current)
     stamped["examined_history_sha256"] = str(history_sha256)
@@ -839,7 +1182,259 @@ def startup_preflight_fingerprints(
         )
         stamped["draw_mode"] = DRAW_MODE_EXPLICIT
         stamped["pair_list_sha256"] = parsed["pair_list_sha256"]
+    else:
+        stamped["draw_mode"] = DRAW_MODE_SEEDED
+        stamped["pair_list_sha256"] = ""
     return stamped
+
+
+def effective_fingerprints(compared: Mapping[str, Any]) -> dict[str, Any]:
+    """The eight fingerprints a report persists, including the history digest."""
+    recorded = {}
+    for name in COMPLETE_FINGERPRINTS:
+        value = compared.get(name)
+        recorded[name] = "" if value is None else value
+    return recorded
+
+
+def resolve_frozen_runtime_settings(
+    frozen: Mapping[str, Any] | None,
+    *,
+    stream: bool = False,
+    request_timeout: float | None = None,
+    stream_total_timeout_seconds: float | None = None,
+    seed: int | None = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """Apply settings a freeze recorded, and refuse a caller value that disagrees.
+
+    A freeze that records streaming turns streaming on when the caller left
+    the default. An explicit caller timeout, ceiling, or seed that disagrees
+    with the freeze is refused. An omitted caller timeout, ceiling, or seed
+    takes the frozen value. An omitted seed with no frozen seed is 4401.
+    """
+    recorded = collect_frozen_settings(frozen)
+    resolved_stream = bool(stream)
+    if "stream" in recorded:
+        frozen_stream = bool(recorded["stream"])
+        if stream and not frozen_stream:
+            raise AxialError(
+                "exp-axial-w1 refused to start. The freeze records streaming off, and this run asked to stream."
+            )
+        resolved_stream = frozen_stream
+    resolved_timeout = request_timeout
+    if "timeout" in recorded:
+        frozen_timeout = float(recorded["timeout"])
+        if request_timeout is not None and float(request_timeout) != frozen_timeout:
+            raise AxialError(
+                "exp-axial-w1 refused to start. Frozen timeout differs: "
+                f"freeze {frozen_timeout:g}, run {float(request_timeout):g}."
+            )
+        resolved_timeout = frozen_timeout
+    resolved_total = stream_total_timeout_seconds
+    if "stream_total_timeout_seconds" in recorded:
+        frozen_total = float(recorded["stream_total_timeout_seconds"])
+        if stream_total_timeout_seconds is not None and float(stream_total_timeout_seconds) != frozen_total:
+            raise AxialError(
+                "exp-axial-w1 refused to start. Frozen stream_total_timeout_seconds differs: "
+                f"freeze {frozen_total:g}, run {float(stream_total_timeout_seconds):g}."
+            )
+        resolved_total = frozen_total
+    resolved_seed = DEFAULT_SEED if seed is None else int(seed)
+    if "seed" in recorded:
+        frozen_seed = int(recorded["seed"])
+        if seed is not None and int(seed) != frozen_seed:
+            raise AxialError(
+                "exp-axial-w1 refused to start. Frozen seed differs: "
+                f"freeze {frozen_seed}, run {int(seed)}."
+            )
+        resolved_seed = frozen_seed
+    return {
+        "stream": resolved_stream,
+        "request_timeout": resolved_timeout,
+        "stream_total_timeout_seconds": resolved_total,
+        "seed": resolved_seed,
+        "recorded": recorded,
+    }
+
+
+def _identity_differences(
+    frozen: Mapping[str, Any] | None,
+    model: Any,
+    model_identity: Mapping[str, Any] | None = None,
+) -> list[str]:
+    recorded = collect_frozen_settings(frozen).get("model_identity")
+    if not recorded:
+        return []
+    current = normalize_model_identity(model_identity) or experiment_model_identity(model)
+    if current is None:
+        return ["model_identity"]
+    mismatched = [name for name, value in recorded.items() if str(current.get(name) or "") != str(value or "")]
+    return ["model_identity"] if mismatched else []
+
+
+def prepare_experiment_runtime(
+    model: Any,
+    *,
+    stream: bool,
+    request_timeout: float | None,
+    stream_total_timeout_seconds: float | None,
+    seed: int,
+) -> dict[str, Any]:
+    """Apply stream, retries, sampling, and timeouts. Does not call the model."""
+    idle = float(EXPERIMENT_REQUEST_TIMEOUT if request_timeout is None else request_timeout)
+    streaming = bool(stream) or experiment_streaming(model)
+    total = None
+    if streaming:
+        total = resolved_stream_ceiling(idle, stream_total_timeout_seconds)
+        apply_experiment_stream(model, True, idle_timeout=idle, total_timeout=total)
+    else:
+        apply_experiment_stream(model, False)
+    sdk_max_retries = force_sdk_max_retries(model, timeout=idle)
+    sampling = apply_experiment_sampling(model, seed=int(seed))
+    run_timeout = configured_timeout(model, idle)
+    return {
+        "idle": idle,
+        "streaming": streaming,
+        "stream_total_timeout_seconds": total,
+        "sdk_max_retries": sdk_max_retries,
+        "sampling": sampling,
+        "timeout": run_timeout,
+        "seed": int(seed),
+    }
+
+
+def verify_frozen_inputs(
+    frozen: Mapping[str, Any],
+    source: Mapping[str, Any],
+    model: Any,
+    *,
+    history_path: str | Path,
+    pair_list_path: str | Path | None = None,
+    seed: int | None = None,
+    commit: str | None = None,
+    stream: bool = False,
+    request_timeout: float | None = None,
+    stream_total_timeout_seconds: float | None = None,
+    model_identity: Mapping[str, Any] | None = None,
+    colab_overlay: Mapping[str, Any] | None = None,
+    relation_review_output_cap: int | None = None,
+    prepare: bool = True,
+) -> dict[str, Any]:
+    """Verify every frozen input before a model call.
+
+    This is the public interface an external launcher shares with
+    :func:`exp_axial_w1`. Pass the full candidate manifest, not only the five
+    base fingerprints. A complete structured freeze must pin the base
+    fingerprints, draw mode, pair-list digest, and examined-history digest.
+    A missing or mismatched required pin raises ``AxialError``.
+
+    An older freeze keeps a compatibility path: pins that are present are
+    checked, including a history digest stored at the top level, and the
+    result is not marked fully verified. ``prepare`` applies the same stream,
+    retry, sampling, and timeout setup the run uses, so the model-config hash
+    matches. It does not send a request.
+    """
+    if model_identity is not None:
+        note_experiment_model_identity(model, model_identity)
+    recorded_overlay = None
+    raw_frozen = _mapping_or_empty(frozen)
+    if isinstance(raw_frozen.get("colab_runtime"), Mapping):
+        recorded_overlay = raw_frozen.get("colab_runtime")
+    if colab_overlay is not None:
+        note_colab_runtime_overlay(model, colab_overlay)
+    if recorded_overlay is not None:
+        current_overlay = colab_runtime_overlay(model)
+        expected_overlay = normalize_colab_runtime_overlay(recorded_overlay)
+        if current_overlay != expected_overlay:
+            raise AxialError(
+                "exp-axial-w1 refused to start. Frozen fingerprints differ: colab_runtime"
+            )
+    resolved = resolve_frozen_runtime_settings(
+        frozen,
+        stream=stream,
+        request_timeout=request_timeout,
+        stream_total_timeout_seconds=stream_total_timeout_seconds,
+        seed=seed,
+    )
+    runtime = None
+    if prepare:
+        runtime = prepare_experiment_runtime(
+            model,
+            stream=bool(resolved["stream"]),
+            request_timeout=resolved["request_timeout"],
+            stream_total_timeout_seconds=resolved["stream_total_timeout_seconds"],
+            seed=int(resolved["seed"]),
+        )
+        timeout = runtime["timeout"]
+        seed_used = int(runtime["seed"])
+    else:
+        timeout = request_timeout
+        seed_used = int(resolved["seed"])
+    current = startup_fingerprint(source, model, commit=commit, timeout=timeout, seed=seed_used)
+    history = load_examined_history(history_path)
+    cap = relation_review_output_cap
+    if cap is None:
+        cap = persisted_relation_review_output_cap(
+            resolve_relation_review_output_cap(configured_completion_cap(model))
+        )
+    compared = startup_preflight_fingerprints(
+        current,
+        history_sha256=str(history["sha256"]),
+        pair_list_path=pair_list_path,
+        relation_review_output_cap=cap,
+    )
+    kind = freeze_kind(frozen)
+    pins = collect_frozen_pins(frozen)
+    missing = missing_complete_pins(frozen) if kind == FREEZE_KIND_COMPLETE else [
+        name for name in COMPLETE_FINGERPRINTS if name not in pins
+    ]
+    if kind == FREEZE_KIND_COMPLETE:
+        absent = missing_complete_pins(frozen)
+        if absent:
+            raise AxialError(
+                "exp-axial-w1 refused to start. Complete freeze is missing pins: " + ", ".join(absent)
+            )
+        mismatched = complete_fingerprint_differences(pins, compared)
+    else:
+        mismatched = fingerprint_differences(pins, compared)
+    identity_mismatch = _identity_differences(frozen, model, model_identity)
+    if identity_mismatch:
+        mismatched = list(mismatched) + identity_mismatch
+    if mismatched:
+        raise AxialError(
+            "exp-axial-w1 refused to start. Frozen fingerprints differ: " + ", ".join(mismatched)
+        )
+    checked = [name for name in COMPLETE_FINGERPRINTS if name in pins]
+    fully_verified = kind == FREEZE_KIND_COMPLETE and not missing and not identity_mismatch
+    if collect_frozen_settings(frozen).get("model_identity") and "model_identity" not in checked:
+        checked.append("model_identity")
+    report = {
+        "kind": kind,
+        "fully_verified": fully_verified,
+        "missing_pins": missing,
+        "checked_pins": checked,
+        "fingerprints": effective_fingerprints(compared),
+        "history_sha256": str(history["sha256"]),
+        "settings": {
+            "stream": bool(resolved["stream"]),
+            "timeout": None if runtime is None else runtime["timeout"],
+            "stream_total_timeout_seconds": None if runtime is None else runtime["stream_total_timeout_seconds"],
+            "seed": seed_used,
+        },
+        "note": (
+            "Every complete pin matched."
+            if fully_verified
+            else (
+                "This freeze is not a complete structured freeze. "
+                "Pins that were present were checked. Missing pins were not verified."
+            )
+        ),
+    }
+    if runtime is not None:
+        report["runtime"] = runtime
+        report["compared"] = compared
+        report["history"] = history
+    return report
 
 
 def split_preserving_ratio(total: int) -> tuple[int, int]:
@@ -1608,25 +2203,49 @@ def resolve_explicit_pair_list(
 def explicit_draw_resume_conflict(saved: Mapping[str, Any], current: Mapping[str, Any]) -> list[str]:
     """Refuse a resume that mixes a seeded draw with an explicit pair list.
 
-    Both sides omit ``draw_mode`` and ``pair_list_sha256`` for the seeded
-    draw. That absence is not a change, so an older seeded checkpoint still
-    resumes. A different mode or a different pair-list hash does not.
+    An older seeded checkpoint omits ``draw_mode`` and ``pair_list_sha256``.
+    That absence still matches a seeded resume. A different mode, a different
+    pair-list hash, a different examined-history digest, or a different
+    recorded fingerprint does not. ``allow_changes`` does not override this.
     """
-    def stamp(procedure: Mapping[str, Any]) -> tuple[str, str]:
+    def spec_of(procedure: Mapping[str, Any]) -> Mapping[str, Any]:
         spec = procedure.get("exp_axial_w1") if isinstance(procedure.get("exp_axial_w1"), Mapping) else {}
-        if not isinstance(spec, Mapping):
-            return "", ""
-        return str(spec.get("draw_mode") or ""), str(spec.get("pair_list_sha256") or "")
+        return spec if isinstance(spec, Mapping) else {}
 
-    saved_mode, saved_hash = stamp(saved)
-    current_mode, current_hash = stamp(current)
-    if not saved_mode and not current_mode and not saved_hash and not current_hash:
-        return []
+    def stamp(procedure: Mapping[str, Any]) -> tuple[str, str, str]:
+        spec = spec_of(procedure)
+        mode = str(spec.get("draw_mode") or "")
+        digest = str(spec.get("pair_list_sha256") or "")
+        history = str(spec.get("examined_history_sha256") or "")
+        fingerprints = spec.get("fingerprints") if isinstance(spec.get("fingerprints"), Mapping) else {}
+        if not history:
+            history = str(fingerprints.get("examined_history_sha256") or "")
+        return mode, digest, history
+
+    saved_mode, saved_hash, saved_history = stamp(saved)
+    current_mode, current_hash, current_history = stamp(current)
+    if not saved_mode and current_mode == DRAW_MODE_SEEDED:
+        saved_mode = DRAW_MODE_SEEDED
+    if not current_mode and saved_mode == DRAW_MODE_SEEDED:
+        current_mode = DRAW_MODE_SEEDED
     conflicts = []
-    if saved_mode != current_mode:
-        conflicts.append("procedure.exp_axial_w1.draw_mode")
-    if saved_hash != current_hash:
-        conflicts.append("procedure.exp_axial_w1.pair_list_sha256")
+    if saved_mode or current_mode or saved_hash or current_hash:
+        if saved_mode != current_mode:
+            conflicts.append("procedure.exp_axial_w1.draw_mode")
+        if saved_hash != current_hash:
+            conflicts.append("procedure.exp_axial_w1.pair_list_sha256")
+    if saved_history and current_history and saved_history != current_history:
+        conflicts.append("procedure.exp_axial_w1.examined_history_sha256")
+    saved_fps = spec_of(saved).get("fingerprints") if isinstance(spec_of(saved).get("fingerprints"), Mapping) else {}
+    current_fps = spec_of(current).get("fingerprints") if isinstance(spec_of(current).get("fingerprints"), Mapping) else {}
+    if saved_fps and current_fps:
+        for name in COMPLETE_FINGERPRINTS:
+            if name not in saved_fps:
+                continue
+            if _fingerprint_pin(saved_fps.get(name)) != _fingerprint_pin(current_fps.get(name)):
+                label = f"procedure.exp_axial_w1.fingerprints.{name}"
+                if label not in conflicts and f"procedure.exp_axial_w1.{name}" not in conflicts:
+                    conflicts.append(label)
     return conflicts
 
 
@@ -3472,12 +4091,14 @@ def exp_axial_w1(
     frozen_fingerprints: Mapping[str, Any],
     baseline_core: Mapping[str, Any] | None = None,
     token_prices: Mapping[str, Any] | None = None,
-    seed: int = DEFAULT_SEED,
+    seed: int | None = None,
     commit: str | None = None,
     stream: bool = False,
     stream_total_timeout_seconds: float | None = None,
     request_timeout: float | None = None,
     pair_list_path: str | Path | None = None,
+    model_identity: Mapping[str, Any] | None = None,
+    colab_overlay: Mapping[str, Any] | None = None,
     **axial_kwargs: Any,
 ) -> dict[str, Any]:
     """Run the experiment offline against the caller's model.
@@ -3496,47 +4117,57 @@ def exp_axial_w1(
     ``pair_list_path`` is opt-in. Omit it and the executed round stays
     ``select_unexamined_draw``. Set it to a local JSON file of the active
     draw counts and that file is the round. A bad file raises before a model
-    call. The five startup fingerprints are not changed either way. A frozen
-    manifest that records ``draw_mode``, ``pair_list_sha256``, or
-    ``examined_history_sha256`` is checked before a model call. Omitting one
-    of those fields does not pin it.
+    call. ``frozen_fingerprints`` may be the five base keys, a legacy
+    candidate manifest, or a complete structured freeze. Verification uses
+    :func:`verify_frozen_inputs`. A complete freeze must pin draw mode, the
+    pair-list digest, and the examined-history digest. An older freeze still
+    starts when the pins it records match, and the report does not call that
+    fully verified.
     """
     if int(axial_kwargs.get("pattern_min_cases", PATTERN_MIN_CASES) or PATTERN_MIN_CASES) != PATTERN_MIN_CASES:
         raise AxialError("exp-axial-w1 does not change pattern_min_cases.")
     if bool(axial_kwargs.get("one_document_one_respondent", False)):
         raise AxialError("exp-axial-w1 keeps one_document_one_respondent off.")
-    # Read the constant here. A default argument would capture 300 at import,
-    # and a caller that patches EXPERIMENT_REQUEST_TIMEOUT would still get 300.
-    idle = float(EXPERIMENT_REQUEST_TIMEOUT if request_timeout is None else request_timeout)
-    streaming = bool(stream) or experiment_streaming(model)
+    verified = verify_frozen_inputs(
+        frozen_fingerprints,
+        source,
+        model,
+        history_path=history_path,
+        pair_list_path=pair_list_path,
+        seed=seed,
+        commit=commit,
+        stream=bool(stream),
+        request_timeout=request_timeout,
+        stream_total_timeout_seconds=stream_total_timeout_seconds,
+        model_identity=model_identity,
+        colab_overlay=colab_overlay,
+        prepare=True,
+    )
+    runtime = verified["runtime"]
+    idle = float(runtime["idle"])
+    streaming = bool(runtime["streaming"])
     if streaming:
-        total = resolved_stream_ceiling(idle, stream_total_timeout_seconds)
-        apply_experiment_stream(model, True, idle_timeout=idle, total_timeout=total)
+        total = float(runtime["stream_total_timeout_seconds"])
         axial_kwargs["axial_request_timeout"] = total
         axial_kwargs["idle_timeout"] = idle
         axial_kwargs["idle_timeout_enforced"] = True
     else:
-        apply_experiment_stream(model, False)
         axial_kwargs["axial_request_timeout"] = idle
-    sdk_max_retries = force_sdk_max_retries(model, timeout=idle)
-    sampling = apply_experiment_sampling(model, seed=int(seed))
-    run_timeout = configured_timeout(model, idle)
-    current = startup_fingerprint(source, model, commit=commit, timeout=run_timeout, seed=int(seed))
-    history = load_examined_history(history_path)
-    relation_cap_for_pins = persisted_relation_review_output_cap(
-        resolve_relation_review_output_cap(configured_completion_cap(model))
-    )
-    compared = startup_preflight_fingerprints(
-        current,
-        history_sha256=str(history["sha256"]),
-        pair_list_path=pair_list_path,
-        relation_review_output_cap=relation_cap_for_pins,
-    )
-    mismatched = fingerprint_differences(frozen_fingerprints, compared)
-    if mismatched:
-        raise AxialError(
-            "exp-axial-w1 refused to start. Frozen fingerprints differ: " + ", ".join(mismatched)
-        )
+    sdk_max_retries = runtime["sdk_max_retries"]
+    sampling = runtime["sampling"]
+    run_timeout = runtime["timeout"]
+    seed = int(runtime["seed"])
+    history = verified["history"]
+    compared = verified["compared"]
+    current = {name: compared[name] for name in _REQUIRED_FINGERPRINTS}
+    fingerprints = dict(verified["fingerprints"])
+    freeze_verification = {
+        "kind": verified["kind"],
+        "fully_verified": verified["fully_verified"],
+        "missing_pins": list(verified["missing_pins"]),
+        "checked_pins": list(verified["checked_pins"]),
+        "note": verified["note"],
+    }
     from automated_grounded_theory.relationship_tiers import selection_restricts_to_raised
 
     book = _as_book(source.get("codebook"))
@@ -3605,20 +4236,14 @@ def exp_axial_w1(
         "sdk_max_retries": sdk_max_retries,
         "timeout": run_timeout,
         "temperature_override": sampling["temperature_override"],
+        "fingerprints": fingerprints,
+        "freeze_verification": freeze_verification,
+        "examined_history_sha256": fingerprints["examined_history_sha256"],
     }
     if explicit is not None:
         report["draw_mode"] = DRAW_MODE_EXPLICIT
         report["pair_list_sha256"] = explicit["pair_list_sha256"]
         report["pair_list_path"] = explicit["path"]
-        report["fingerprints"] = {
-            "commit": current["commit"],
-            "export_manifest": current["export_manifest"],
-            "model_config": current["model_config"],
-            "prompts": current["prompts"],
-            "eligibility_rules": current["eligibility_rules"],
-            "draw_mode": DRAW_MODE_EXPLICIT,
-            "pair_list_sha256": explicit["pair_list_sha256"],
-        }
     del baseline_core
     if draw["status"] != "selected":
         reason = str(draw.get("reason") or "class_shortfall")
@@ -3691,6 +4316,9 @@ def exp_axial_w1(
             "Provider retries and the chat model's max_retries are 0. "
             "Quote-copy retries and schema repairs are dispatched through the accounted pool."
         ),
+        "examined_history_sha256": fingerprints["examined_history_sha256"],
+        "fingerprints": dict(fingerprints),
+        "freeze_kind": freeze_verification["kind"],
     }
     if explicit is not None:
         spec["draw_mode"] = DRAW_MODE_EXPLICIT

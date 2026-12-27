@@ -101,7 +101,12 @@ def test_default_round_matches_the_seeded_sampler_and_records_no_pair_list(tmp_p
     assert report["executed_draw"]["method"] == DRAW_MODE_SEEDED
     assert "draw_mode" not in report
     assert "pair_list_sha256" not in report
-    assert "fingerprints" not in report
+    assert report["fingerprints"]["draw_mode"] == DRAW_MODE_SEEDED
+    assert report["fingerprints"]["pair_list_sha256"] == ""
+    assert report["fingerprints"]["examined_history_sha256"] == load_examined_history(history)["sha256"]
+    assert report["freeze_verification"]["kind"] == "legacy"
+    assert report["freeze_verification"]["fully_verified"] is False
+    assert "examined_history_sha256" in report["freeze_verification"]["missing_pins"]
     spec = report["result"].metadata["procedure"]["exp_axial_w1"]
     assert "draw_mode" not in spec
     assert "pair_list_sha256" not in spec
@@ -152,6 +157,7 @@ def test_explicit_pair_list_is_the_round_and_records_its_hash(tmp_path):
     assert report["executed_draw"]["pair_list_sha256"] == digest
     assert report["fingerprints"]["draw_mode"] == DRAW_MODE_EXPLICIT
     assert report["fingerprints"]["pair_list_sha256"] == digest
+    assert report["fingerprints"]["examined_history_sha256"] == load_examined_history(history)["sha256"]
     assert report["fingerprints"]["prompts"] == PROMPTS
     assert report["fingerprints"]["eligibility_rules"] == ELIGIBILITY
     assert set(report["fingerprints"]) >= _FINGERPRINT_KEYS
@@ -239,41 +245,44 @@ def test_manifest_records_the_pair_list_hash_only_when_asked(tmp_path):
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    plain = module.build_manifest(None, commit="offline-fixture")
-    assert "draw_mode" not in plain
-    assert "pair_list_sha256" not in plain
+    source_path = tmp_path / "source.json"
+    source_path.write_text(json.dumps(source), encoding="utf-8")
+    history = tmp_path / "examined-history.json"
+    _history(history, [{"from_id": "s00", "to_id": "s01"}], [])
+    plain = module.build_manifest(source_path, commit="offline-fixture", history_path=history)
+    assert plain["draw_mode"] == "direct_seeded_draw"
+    assert plain["pair_list_sha256"] is None
     assert plain["prompts"] == PROMPTS
     assert plain["eligibility_rules"] == ELIGIBILITY
     assert plain["policy_version"] == "0.9.47"
     assert plain["seed"] == 4401
-    assert "examined_history_sha256" not in plain
-    recorded = module.build_manifest(None, commit="offline-fixture", pair_list_path=path)
+    assert plain["examined_history_sha256"] == load_examined_history(history)["sha256"]
+    recorded = module.build_manifest(source_path, commit="offline-fixture", history_path=history, pair_list_path=path)
     assert recorded["draw_mode"] == DRAW_MODE_EXPLICIT
     assert recorded["pair_list_sha256"] == explicit_pair_list_sha256({CLASS_SAME: same, CLASS_LEXICAL: lexical})
     assert recorded["prompts"] == plain["prompts"]
     assert recorded["eligibility_rules"] == plain["eligibility_rules"]
     assert recorded["model_config"] == plain["model_config"]
     assert recorded["policy_version"] == plain["policy_version"]
-    history = tmp_path / "examined-history.json"
-    _history(history, [{"from_id": "s00", "to_id": "s01"}], [])
-    with_history = module.build_manifest(None, commit="offline-fixture", history_path=history)
+    with_history = module.build_manifest(source_path, commit="offline-fixture", history_path=history)
     assert with_history["examined_history_sha256"] == load_examined_history(history)["sha256"]
     assert with_history["examined_history_name"] == history.name
     assert with_history["model_config"] == plain["model_config"]
     assert with_history["prompts"] == plain["prompts"]
     assert with_history["eligibility_rules"] == plain["eligibility_rules"]
     assert with_history["policy_version"] == plain["policy_version"]
-    assert "draw_mode" not in with_history
+    assert with_history["draw_mode"] == "direct_seeded_draw"
     assert module.main([
         "--out", str(tmp_path / "cli.json"),
         "--commit", "offline-fixture",
         "--seed", "4401",
+        "--source", str(source_path),
         "--examined-history", str(history),
     ]) == 0
     cli = json.loads((tmp_path / "cli.json").read_text(encoding="utf-8"))
     assert cli["seed"] == 4401
     assert cli["examined_history_sha256"] == with_history["examined_history_sha256"]
-    assert "draw_mode" not in cli
+    assert cli["draw_mode"] == "direct_seeded_draw"
 
 
 def test_startup_fingerprint_differences_cover_pinned_draw_and_history(tmp_path):
@@ -298,8 +307,8 @@ def test_startup_fingerprint_differences_cover_pinned_draw_and_history(tmp_path)
     assert current["draw_mode"] == DRAW_MODE_EXPLICIT
     assert current["pair_list_sha256"] == digest
     assert current["examined_history_sha256"] == history_sha
-    assert "draw_mode" not in seeded
-    assert "pair_list_sha256" not in seeded
+    assert seeded["draw_mode"] == DRAW_MODE_SEEDED
+    assert seeded["pair_list_sha256"] == ""
     assert fingerprint_differences(matching, current) == []
     assert fingerprint_differences(opened, current) == []
     assert fingerprint_differences({**opened, "draw_mode": "", "examined_history_sha256": None}, current) == []
